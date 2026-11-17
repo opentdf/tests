@@ -209,14 +209,30 @@ if [ "$1" == "supports" ]; then
       exit $?
       ;;
     dpop | dpop_nonce_challenge)
-      java -jar "$SCRIPT_DIR"/cmdline.jar supports "$2"
-      exit $?
+      # `cmdline.jar supports` exists from v0.18.0. Every older release
+      # always sends DPoP proofs (scheme DPoP), but has no KAS nonce retry.
+      if java -jar "$SCRIPT_DIR"/cmdline.jar --version | jq -re .version | awk -F. '{ exit !($1 > 0 || $2 >= 18) }'; then
+        java -jar "$SCRIPT_DIR"/cmdline.jar supports "$2"
+        exit $?
+      fi
+      if [[ "$2" == dpop ]]; then
+        exit 0
+      fi
+      echo "dpop_nonce_challenge unsupported: java-sdk before v0.18.0"
+      exit 1
       ;;
     http_range_source | partial_decrypt)
       # java-sdk#420, first released in 0.20.0. A version gate rather than
       # `cmdline.jar supports`, so a build with the feature cannot skip it.
       set -o pipefail
       java -jar "$SCRIPT_DIR"/cmdline.jar --version | jq -re .version | awk -F. '{ if ($1 > 0 || ($1 == 0 && $2 >= 20)) exit 0; else exit 1; }'
+      exit $?
+      ;;
+    dpop_path_htu)
+      # gRPC builds (before v0.8.0) sign "/" + the full method name. From
+      # v0.8.0 connect-kotlin signs the full request URL.
+      set -o pipefail
+      java -jar "$SCRIPT_DIR"/cmdline.jar --version | jq -re .version | awk -F. '{ exit !($1 == 0 && $2 < 8) }'
       exit $?
       ;;
     chunky)
