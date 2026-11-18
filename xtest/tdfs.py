@@ -183,6 +183,11 @@ feature_type = Literal[
     # proofs whenever they can, so they bind tokens on any client that allows
     # DPoP, not only one that requires it.
     "dpop_path_htu",
+    # SDK: signs every Connect proof with htm POST, even for the GETs
+    # connect-kotlin sends for idempotent RPCs: java-sdk v0.8.0 to v0.17.x,
+    # before its RFC 9449 rewrite (java-sdk#374). Platforms that check the
+    # request's real method, from v0.18.0, reject those calls.
+    "dpop_post_htm",
     "ecwrap",
     # Encrypt more than 64 GB (64e9 bytes) of plaintext. web-sdk refuses past
     # GLOBAL_BYTE_LIMIT, 64e9 (WS-9363); java-sdk refused past 2**36 until
