@@ -28,7 +28,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 import assertions
 import tdfs
 
-pytestmark = pytest.mark.core
+pytestmark = [pytest.mark.core, pytest.mark.no_audit_logs]
 
 ZERO_KEY = bytes(32)
 PLAINTEXT = b"A TDF that names no key access server.\n" * 4
