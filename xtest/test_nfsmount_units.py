@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -46,6 +47,20 @@ def fetched(log: list[Request], start: int, end: int, status: int) -> bool:
         and r.end is not None
     ]
     return any(s <= start and end <= e for s, e in rangeserve.merge(spans))
+
+
+def test_preflight_missing_sudo_is_unavailable():
+    with (
+        patch.object(nfsmount.sys, "platform", "linux"),
+        patch.object(nfsmount.os, "geteuid", return_value=1000),
+        patch.object(nfsmount.shutil, "which", return_value="/sbin/mount.nfs"),
+        patch.object(
+            nfsmount.subprocess, "run", side_effect=FileNotFoundError("sudo")
+        ) as run,
+    ):
+        with pytest.raises(nfsmount.Unavailable, match="sudo is missing"):
+            nfsmount.preflight()
+        run.assert_called_once_with(["sudo", "-n", "true"], capture_output=True)
 
 
 def test_full_file(nfs_mount: Mounter, tmp_path: Path):

@@ -73,11 +73,15 @@ def preflight() -> None:
         raise Unavailable(f"no NFS mount support on {sys.platform}")
     if not (shutil.which("mount.nfs") or Path("/sbin/mount.nfs").exists()):
         raise Unavailable("mount.nfs is missing; install nfs-common")
-    if (
-        _sudo()
-        and subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode
-    ):
-        raise Unavailable("mounting NFS on Linux needs passwordless sudo")
+    if sudo := _sudo():
+        try:
+            probe = subprocess.run([*sudo, "true"], capture_output=True)
+        except FileNotFoundError as e:
+            raise Unavailable(
+                "sudo is missing; install it to mount NFS on Linux"
+            ) from e
+        if probe.returncode:
+            raise Unavailable("mounting NFS on Linux needs passwordless sudo")
 
 
 def build(out_dir: Path) -> Path:
