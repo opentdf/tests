@@ -286,7 +286,7 @@ def test_embedded_key_cannot_override_configured_key(
 
     forged = _signed_key_override_variant(ct_file, "unrelated", unrelated, embedded)
     forged_out = encrypted_tdf.rt_file(forged, decrypt_sdk, "unrelated")
-    with pytest.raises(subprocess.CalledProcessError):
+    with pytest.raises(subprocess.CalledProcessError) as rejected:
         decrypt_sdk.decrypt(
             forged,
             forged_out,
@@ -294,6 +294,15 @@ def test_embedded_key_cannot_override_configured_key(
             assertion_verification_file_rs_and_hs_keys,
             expect_error=True,
         )
+    expected_error = {
+        "go": b"assertion verification failed: assertion: failed to verify with provided key",
+        "java": b"unable to verify assertion signature",
+        "js": b"verifying assertion failed:",
+    }[decrypt_sdk.sdk]
+    output = (rejected.value.output or b"") + (rejected.value.stderr or b"")
+    assert expected_error in output.lower(), (
+        f"{decrypt_sdk} rejected the forged TDF for an unexpected reason: {output!r}"
+    )
 
 
 def test_tdf_assertions_422_format(
