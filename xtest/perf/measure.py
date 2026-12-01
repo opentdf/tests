@@ -27,14 +27,16 @@ itself. That module's docstring has the measurements behind this.
 
 from __future__ import annotations
 
+import math
 import os
 import subprocess
 import sys
 import tempfile
 import threading
+from collections.abc import Sequence
 from dataclasses import dataclass, fields
 from pathlib import Path
-from typing import IO
+from typing import IO, Any
 
 #: ``ru_maxrss`` is kilobytes on Linux and bytes on macOS. There is no portable
 #: way to ask, so branch on the platform.
@@ -45,9 +47,40 @@ _STDERR_TAIL_BYTES = 4000
 
 _LAUNCHER = Path(__file__).with_name("_launcher.py")
 
+#: Default per-invocation wall-clock ceiling when no payload size is given.
+DEFAULT_TIMEOUT_S = 600.0
+
+#: Cold CLI startup allowance: JVM boot, npx resolution, OIDC and KAS key fetch.
+STARTUP_TIMEOUT_S = 120.0
+
+#: Minimum sustained throughput expected once startup finishes (5 MiB/s).
+MIN_THROUGHPUT_BYTES_PER_S = 5 * 2**20
+
 #: Grace period on top of the launcher's own timeout, before this process
 #: gives up on it. Only reachable if the launcher itself wedges.
-_LAUNCHER_GRACE_S = 30.0
+LAUNCHER_GRACE_S = 30.0
+
+#: How long the launcher gets to kill the CLI's group after SIGTERM.
+TERM_GRACE_S = 10.0
+
+
+def validate_timeout(timeout_s: float, name: str = "timeout_s") -> float:
+    """Require a positive, finite timeout: ``0`` disarms ``setitimer`` and ``inf`` disables the guard."""
+    if not math.isfinite(timeout_s) or timeout_s <= 0.0:
+        raise ValueError(f"{name} must be a positive, finite number, got {timeout_s}")
+    return float(timeout_s)
+
+
+def timeout_for_size(n_bytes: int) -> float:
+    """Per-invocation wall-clock ceiling for ``n_bytes`` of payload.
+
+    Covers cold CLI startup plus sustained work at
+    :data:`MIN_THROUGHPUT_BYTES_PER_S`, so small runs fail within ~2m while
+    2.1 GiB gets ~9m and 100 GiB+ scales without caller-supplied magic numbers.
+    """
+    if n_bytes < 0:
+        raise ValueError(f"n_bytes must be non-negative, got {n_bytes}")
+    return STARTUP_TIMEOUT_S + n_bytes / MIN_THROUGHPUT_BYTES_PER_S
 
 
 class MeasurementError(RuntimeError):
@@ -120,12 +153,40 @@ def format_metric(name: str, value: float) -> str:
             raise KeyError(f"unknown metric {name!r}")
 
 
+def launcher_command(
+    result_path: Path, timeout_s: float | None, argv: Sequence[str]
+) -> list[str]:
+    """Build the command line that runs ``argv`` inside :mod:`perf._launcher`."""
+    timeout_arg = (
+        "-" if timeout_s is None else repr(validate_timeout(timeout_s, "timeout_s"))
+    )
+    return [
+        sys.executable,
+        "-I",
+        "-S",
+        str(_LAUNCHER),
+        str(result_path),
+        timeout_arg,
+        *argv,
+    ]
+
+
+def stop_launcher(proc: subprocess.Popen[Any], grace_s: float = TERM_GRACE_S) -> None:
+    """Stop the launcher via SIGTERM so it takes the CLI's process group with it."""
+    proc.terminate()
+    try:
+        proc.wait(grace_s)
+    except subprocess.TimeoutExpired:
+        proc.kill()  # Wedged; its CLI may outlive it.
+        proc.wait()
+
+
 def measure(
     argv: list[str],
     env: dict[str, str] | None = None,
     cwd: Path | None = None,
     *,
-    timeout_s: float | None = 600.0,
+    timeout_s: float | None = DEFAULT_TIMEOUT_S,
     check: bool = True,
 ) -> Sample:
     """Run ``argv`` once and return its resource usage.
@@ -141,7 +202,10 @@ def measure(
     Raises:
         MeasurementError: on non-zero exit (when ``check``), on timeout, or if
             the process could not be started.
+        ValueError: if ``timeout_s`` is not positive and finite.
     """
+    if timeout_s is not None:
+        timeout_s = validate_timeout(timeout_s, "timeout_s")
     if not hasattr(os, "wait4"):  # pragma: no cover - Unix-only test suite
         raise MeasurementError(
             "per-process rusage requires os.wait4, which this platform lacks"
@@ -155,15 +219,7 @@ def measure(
         tempfile.TemporaryDirectory() as scratch,
     ):
         result_path = Path(scratch) / "rusage"
-        launcher_argv = [
-            sys.executable,
-            "-I",
-            "-S",
-            str(_LAUNCHER),
-            str(result_path),
-            "-" if timeout_s is None else repr(float(timeout_s)),
-            *argv,
-        ]
+        launcher_argv = launcher_command(result_path, timeout_s, argv)
         try:
             proc = subprocess.Popen(
                 launcher_argv, stdout=out, stderr=err, env=env, cwd=cwd
@@ -174,10 +230,12 @@ def measure(
             ) from e
 
         # The launcher enforces the real timeout and kills the measured process
-        # group. This only covers the launcher itself wedging.
+        # group. This only covers the launcher itself wedging or an interrupt.
         backstop: threading.Timer | None = None
         if timeout_s is not None:
-            backstop = threading.Timer(timeout_s + _LAUNCHER_GRACE_S, proc.kill)
+            backstop = threading.Timer(
+                timeout_s + LAUNCHER_GRACE_S, stop_launcher, args=(proc,)
+            )
             backstop.daemon = True
             backstop.start()
         try:
@@ -185,8 +243,10 @@ def measure(
         finally:
             if backstop is not None:
                 backstop.cancel()
+            if proc.poll() is None:
+                stop_launcher(proc)
 
-        reading = _read_result(result_path, argv)
+        reading = read_reading(result_path, argv)
         if reading.exec_errno:
             raise MeasurementError(
                 f"could not start {argv[0]!r}: {os.strerror(reading.exec_errno)}"
@@ -198,8 +258,8 @@ def measure(
 
         sample = Sample(
             wall_ns=reading.wall_ns,
-            cpu_s=(reading.utime_us + reading.stime_us) / 1e6,
-            max_rss_bytes=reading.maxrss_raw * _RSS_SCALE,
+            cpu_s=reading.cpu_s,
+            max_rss_bytes=reading.max_rss_bytes,
             exit_code=os.waitstatus_to_exitcode(reading.status),
             rss_floor_bytes=reading.floor_bytes,
         )
@@ -211,8 +271,8 @@ def measure(
 
 
 @dataclass(frozen=True, slots=True)
-class _Reading:
-    """The launcher's raw report, before it is turned into a :class:`Sample`."""
+class Reading:
+    """The launcher's raw report, shared by :func:`measure` and direct launcher callers."""
 
     status: int
     wall_ns: int
@@ -223,25 +283,33 @@ class _Reading:
     timed_out: int
     exec_errno: int
 
+    @property
+    def max_rss_bytes(self) -> int:
+        return self.maxrss_raw * _RSS_SCALE
 
-#: Integers the launcher writes, one per :class:`_Reading` field.
-_RESULT_FIELD_COUNT = len(fields(_Reading))
+    @property
+    def cpu_s(self) -> float:
+        return (self.utime_us + self.stime_us) / 1e6
 
 
-def _read_result(path: Path, argv: list[str]) -> _Reading:
+#: Integers the launcher writes, one per :class:`Reading` field.
+_RESULT_FIELD_COUNT = len(fields(Reading))
+
+
+def read_reading(path: Path, argv: Sequence[str]) -> Reading:
     """Parse the launcher's report, or say clearly that it never made one."""
     try:
-        fields = [int(v) for v in path.read_text().split()]
+        raw_fields = [int(v) for v in path.read_text().split()]
     except (OSError, ValueError) as e:
         raise MeasurementError(
             f"the measurement launcher did not report on {argv[0]!r}: {e}"
         ) from e
-    if len(fields) != _RESULT_FIELD_COUNT:
+    if len(raw_fields) != _RESULT_FIELD_COUNT:
         raise MeasurementError(
-            f"the measurement launcher reported {len(fields)} fields for "
+            f"the measurement launcher reported {len(raw_fields)} fields for "
             f"{argv[0]!r}, expected {_RESULT_FIELD_COUNT}"
         )
-    return _Reading(*fields)
+    return Reading(*raw_fields)
 
 
 def _tail(fh: IO[bytes]) -> str:

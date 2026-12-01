@@ -210,26 +210,63 @@ class TestFailureHandling:
             time.sleep(30)
             """
         )
-        proc = subprocess.Popen(
-            [
-                sys.executable,
-                "-I",
-                "-S",
-                str(measure._LAUNCHER),
-                str(result_path),
-                "0.08",
-                *child,
-            ]
-        )
+        proc = subprocess.Popen(measure.launcher_command(result_path, 0.08, child))
         while not pidfile.exists():
             time.sleep(0.005)
         time.sleep(0.07)
         proc.terminate()
         assert proc.wait(timeout=5) == 0
-        reading = measure._read_result(result_path, child)
+        reading = measure.read_reading(result_path, child)
         assert reading.timed_out == 1
         with pytest.raises(ProcessLookupError):
             os.kill(int(pidfile.read_text()), 0)
+
+    @pytest.mark.parametrize("bad", [0.0, -1.0, float("inf"), float("nan")])
+    def test_invalid_timeout_raises_before_spawning(self, bad: float):
+        # 0.0 disarms setitimer(ITIMER_REAL) instead of timing out, and inf
+        # silently disables the guard.
+        with pytest.raises(ValueError, match="timeout_s"):
+            measure.measure(python_child("pass"), timeout_s=bad)
+
+    def test_interrupting_measure_reaps_the_measured_process_group(
+        self, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ):
+        import time
+
+        pidfile = tmp_path / "child.pid"
+        real_popen = subprocess.Popen
+
+        class InterruptedPopen(real_popen):
+            def wait(self, timeout=None):  # type: ignore[override]
+                if timeout is None:
+                    while not pidfile.exists():
+                        time.sleep(0.005)
+                    raise KeyboardInterrupt
+                return super().wait(timeout=timeout)
+
+        monkeypatch.setattr(subprocess, "Popen", InterruptedPopen)
+        with pytest.raises(KeyboardInterrupt):
+            measure.measure(
+                python_child(
+                    f"""
+                    import os, pathlib, time
+                    pathlib.Path({str(pidfile)!r}).write_text(str(os.getpid()))
+                    time.sleep(30)
+                    """
+                ),
+                timeout_s=60.0,
+            )
+        with pytest.raises(ProcessLookupError):
+            os.kill(int(pidfile.read_text()), 0)
+
+    def test_timeout_for_size_scales_monotonically(self):
+        small = measure.timeout_for_size(5 * 2**20)
+        medium = measure.timeout_for_size(2 * 2**30)
+        huge = measure.timeout_for_size(100 * 2**30)
+        assert measure.STARTUP_TIMEOUT_S < small < medium < huge
+        assert medium < 600.0
+        with pytest.raises(ValueError, match="n_bytes"):
+            measure.timeout_for_size(-1)
 
     def test_large_output_does_not_deadlock(self):
         # os.wait4 does not drain pipes. If stdout were a pipe, a child writing

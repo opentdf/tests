@@ -19,7 +19,7 @@ import math
 from collections import Counter
 from dataclasses import dataclass, field
 
-from perf.measure import METRICS
+from perf.measure import DEFAULT_TIMEOUT_S, METRICS, validate_timeout
 
 # Statistical constants come from their single source of truth. Do not
 # redefine them here -- what is validated and what is analysed must agree.
@@ -66,7 +66,7 @@ class BenchConfig:
     confidence: float = DEFAULT_CONFIDENCE
     n_resamples: int = DEFAULT_BOOTSTRAP_RESAMPLES
     #: Per-invocation timeout. A wedged CLI must not eat the whole job.
-    timeout_s: float = 600.0
+    timeout_s: float = DEFAULT_TIMEOUT_S
     #: Metrics whose verdict can fail the build. CPU time is measured and
     #: reported but excluded: it is the noisiest of the three on a shared
     #: runner, and a real CPU regression shows up in wall clock anyway.
@@ -86,8 +86,7 @@ class BenchConfig:
         # ones: `inf` disables the guard it configures without saying so.
         if not math.isfinite(self.budget_seconds) or self.budget_seconds <= 0.0:
             raise ValueError("budget_seconds must be a positive, finite number")
-        if not math.isfinite(self.timeout_s) or self.timeout_s <= 0.0:
-            raise ValueError("timeout_s must be a positive, finite number")
+        validate_timeout(self.timeout_s, "timeout_s")
         if not math.isfinite(self.threshold) or self.threshold <= 1.0:
             raise ValueError("threshold is a ratio above 1.0, e.g. 1.15 for 15%")
         if not (0.0 < self.confidence < 1.0):
