@@ -12,7 +12,7 @@ import rfc8785
 from cryptography import x509
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 Type = Literal["handling", "other"]
@@ -454,8 +454,8 @@ def assert_bound(
     copied each assertion through unchanged and kept its signing key out of
     the manifest. Every assertion's claims are checked, including any the
     writer added on its own (java adds system-metadata). Signatures are only
-    verified for assertions in ``keys``; the rest are signed with the payload
-    key, which the test never sees.
+    verified with the strict reference verifier for assertions in ``keys``;
+    the rest are signed with the payload key, which the test never sees.
     """
     written = {a["id"]: a for a in manifest.get("assertions") or []}
     for want in expected:
@@ -473,6 +473,29 @@ def assert_bound(
         )
 
     for id, raw in written.items():
+        key = keys.keys.get(id) if keys else None
+        if key:
+            if key.alg == "HS256":
+                selected = VerificationKey("HS256", key.key.encode("utf-8"))
+            elif key.alg == "RS256":
+                public_key = serialization.load_pem_public_key(key.key.encode("ascii"))
+                assert isinstance(public_key, rsa.RSAPublicKey)
+                selected = VerificationKey("RS256", public_key)
+            else:
+                raise AssertionError(f"unsupported binding algorithm {key.alg!r}")
+            segments = manifest["encryptionInformation"]["integrityInformation"][
+                "segments"
+            ]
+            aggregate = b"".join(
+                base64.b64decode(s["hash"], validate=True) for s in segments
+            )
+            try:
+                verify_assertion_binding(
+                    raw, selected, aggregate, legacy=not manifest.get("schemaVersion")
+                )
+            except AssertionFailure as e:
+                raise AssertionError(f"assertion {id!r}: {e}") from e
+            continue
         binding = Binding.model_validate(raw.get("binding"))
         jws = parse_jws(binding.signature)
         hash_hex = assertion_hash(raw)
@@ -482,14 +505,10 @@ def assert_bound(
         assert jws.claims.get("assertionSig") == assertion_sig(manifest, hash_hex), (
             f"assertion {id!r}: assertionSig claim does not bind this payload"
         )
-        key = keys.keys.get(id) if keys else None
-        if key:
-            verify_jws_signature(jws, key)
-        else:
-            assert jws.header.get("alg") == "HS256", (
-                f"assertion {id!r} has no key of its own, so must be HS256 over "
-                f"the payload key; got {jws.header.get('alg')!r}"
-            )
+        assert jws.header.get("alg") == "HS256", (
+            f"assertion {id!r} has no key of its own, so must be HS256 over "
+            f"the payload key; got {jws.header.get('alg')!r}"
+        )
 
 
 #### REFERENCE VERIFIER (spec Section 8, steps 3.3 to 3.9)
@@ -555,7 +574,7 @@ def _public_key_identity(public_key: Any) -> tuple[Any, ...]:
 def _jwk_uint(jwk: dict[str, Any], member: str) -> int:
     value = jwk.get(member)
     data = _b64url_strict(value) if isinstance(value, str) else None
-    if not data:
+    if not data or (len(data) > 1 and data[0] == 0):
         raise AssertionFailure(
             "invalid-embedded-key", f"jwk {member!r} is not a base64url integer"
         )
@@ -575,11 +594,37 @@ def _jwk_identity(jwk: Any) -> tuple[Any, ...]:
         raise AssertionFailure(
             "invalid-embedded-key", f"jwk has private members {private}"
         )
-    if kty != "RSA":
-        # Not an RSA key, so it cannot be the selected one; the RFC 7638
-        # thumbprints would differ whatever its other members say.
-        return ("JWK", kty, json.dumps(jwk, sort_keys=True))
-    return ("RSA", _jwk_uint(jwk, "n"), _jwk_uint(jwk, "e"))
+    try:
+        if kty == "RSA":
+            public_key = rsa.RSAPublicNumbers(
+                e=_jwk_uint(jwk, "e"), n=_jwk_uint(jwk, "n")
+            ).public_key()
+            return _public_key_identity(public_key)
+        if kty == "EC":
+            curves = {
+                "P-256": ec.SECP256R1,
+                "P-384": ec.SECP384R1,
+                "P-521": ec.SECP521R1,
+            }
+            crv = jwk.get("crv")
+            if not isinstance(crv, str) or crv not in curves:
+                raise ValueError("missing or unsupported EC curve")
+            curve = curves[crv]()
+            coordinates = []
+            for member in ("x", "y"):
+                value = jwk.get(member)
+                data = _b64url_strict(value) if isinstance(value, str) else None
+                if data is None or len(data) != (curve.key_size + 7) // 8:
+                    raise ValueError(f"invalid EC coordinate {member!r}")
+                coordinates.append(int.from_bytes(data, "big"))
+            return _public_key_identity(
+                ec.EllipticCurvePublicNumbers(
+                    coordinates[0], coordinates[1], curve
+                ).public_key()
+            )
+    except ValueError as e:
+        raise AssertionFailure("invalid-embedded-key", f"invalid jwk: {e}") from None
+    raise AssertionFailure("invalid-embedded-key", f"unsupported jwk kty {kty!r}")
 
 
 def _x5c_identity(x5c: Any) -> tuple[Any, ...]:
