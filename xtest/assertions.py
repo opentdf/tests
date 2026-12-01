@@ -206,8 +206,6 @@ def check_ijson(value: Any) -> None:
         case list():
             for element in value:
                 check_ijson(element)
-        case _:
-            pass
 
 
 def _check_names(obj: dict[str, Any], modelled: tuple[str, ...], level: str) -> None:
@@ -270,12 +268,12 @@ def parse_manifest(raw: str | bytes) -> dict[str, Any]:
 
 def assertion_id(a: dict[str, Any]) -> str:
     """The exact ``id`` (spec 3.3): a nonempty string, never trimmed or folded."""
-    id = a.get("id")
-    if not isinstance(id, str) or not id:
+    identifier = a.get("id")
+    if not isinstance(identifier, str) or not identifier:
         raise AssertionFailure(
-            "invalid-id", f"id must be a nonempty string, not {id!r}"
+            "invalid-id", f"id must be a nonempty string, not {identifier!r}"
         )
-    return id
+    return identifier
 
 
 def check_statement(a: dict[str, Any]) -> None:
@@ -651,14 +649,13 @@ def _check_embedded_keys(header: dict[str, Any], key: VerificationKey) -> None:
         raise AssertionFailure(
             "invalid-embedded-key", f"{present} present with an HMAC key"
         )
-    identities = []
     if "jwk" in header:
-        identities.append(_jwk_identity(header["jwk"]))
-    if "x5c" in header:
-        identities.append(_x5c_identity(header["x5c"]))
-    if len(identities) == 2 and identities[0] != identities[1]:
-        raise AssertionFailure("invalid-embedded-key", "jwk and x5c keys differ")
-    if identities[0] != _public_key_identity(key.material):
+        embedded_identity = _jwk_identity(header["jwk"])
+        if "x5c" in header and embedded_identity != _x5c_identity(header["x5c"]):
+            raise AssertionFailure("invalid-embedded-key", "jwk and x5c keys differ")
+    else:
+        embedded_identity = _x5c_identity(header["x5c"])
+    if embedded_identity != _public_key_identity(key.material):
         raise AssertionFailure(
             "signer-not-permitted", "embedded key is not the selected key"
         )
