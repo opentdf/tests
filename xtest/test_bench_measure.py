@@ -194,6 +194,43 @@ class TestFailureHandling:
         with pytest.raises(MeasurementError, match="measurement timeout"):
             measure.measure(python_child("import time; time.sleep(30)"), timeout_s=0.5)
 
+    def test_sigterm_racing_alarm_still_kills_group_and_writes_report(self, tmp_path):
+        # Regression test: if SIGTERM hits _launcher right as ITIMER_REAL
+        # expires, SIGALRM must already be blocked/disarmed inside
+        # `except _Timeout:` so it cannot raise a second uncaught _Timeout and
+        # skip writing the result file.
+        import time
+
+        pidfile = tmp_path / "child.pid"
+        result_path = tmp_path / "rusage"
+        child = python_child(
+            f"""
+            import os, pathlib, time
+            pathlib.Path({str(pidfile)!r}).write_text(str(os.getpid()))
+            time.sleep(30)
+            """
+        )
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-I",
+                "-S",
+                str(measure._LAUNCHER),
+                str(result_path),
+                "0.08",
+                *child,
+            ]
+        )
+        while not pidfile.exists():
+            time.sleep(0.005)
+        time.sleep(0.07)
+        proc.terminate()
+        assert proc.wait(timeout=5) == 0
+        reading = measure._read_result(result_path, child)
+        assert reading.timed_out == 1
+        with pytest.raises(ProcessLookupError):
+            os.kill(int(pidfile.read_text()), 0)
+
     def test_large_output_does_not_deadlock(self):
         # os.wait4 does not drain pipes. If stdout were a pipe, a child writing
         # more than the pipe buffer would block forever and hang the job.
