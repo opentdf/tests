@@ -200,8 +200,8 @@ def measure(
         check: raise :class:`MeasurementError` on a non-zero exit.
 
     Raises:
-        MeasurementError: on non-zero exit (when ``check``), on timeout, or if
-            the process could not be started.
+        MeasurementError: on non-zero exit (when ``check``), timeout,
+            interruption, an unknown exit status, or failure to start.
         ValueError: if ``timeout_s`` is not positive and finite.
     """
     if timeout_s is not None:
@@ -252,8 +252,14 @@ def measure(
                 f"could not start {argv[0]!r}: {os.strerror(reading.exec_errno)}"
             )
         if reading.timed_out:
+            if timeout_s is None:
+                raise MeasurementError(f"{argv[0]!r} measurement was interrupted")
             raise MeasurementError(
                 f"{argv[0]!r} exceeded the {timeout_s:g}s measurement timeout"
+            )
+        if reading.status < 0:
+            raise MeasurementError(
+                f"could not determine the exit status of {argv[0]!r} after a signal"
             )
 
         sample = Sample(
@@ -272,7 +278,11 @@ def measure(
 
 @dataclass(frozen=True, slots=True)
 class Reading:
-    """The launcher's raw report, shared by :func:`measure` and direct launcher callers."""
+    """The launcher's raw report, shared by :func:`measure` and direct launcher callers.
+
+    ``status == -1`` means a signal arrived after the child was reaped but
+    before its wait status could be saved. Callers must reject that reading.
+    """
 
     status: int
     wall_ns: int

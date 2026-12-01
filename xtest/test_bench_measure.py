@@ -13,6 +13,8 @@ import os
 import subprocess
 import sys
 import textwrap
+import time
+from pathlib import Path
 
 import pytest
 
@@ -31,6 +33,16 @@ pytestmark = [
 def python_child(body: str) -> list[str]:
     """Build an argv running a short Python snippet as a child process."""
     return [sys.executable, "-c", textwrap.dedent(body)]
+
+
+def wait_for_pidfile(pidfile: Path, proc: subprocess.Popen[bytes]) -> None:
+    """Wait for a measured child to start without hanging if the launcher exits."""
+    deadline = time.monotonic() + 5
+    while not pidfile.exists() and proc.poll() is None and time.monotonic() < deadline:
+        time.sleep(0.005)
+    assert pidfile.exists(), (
+        f"measured child did not start; launcher exited {proc.poll()}"
+    )
 
 
 class TestWallClock:
@@ -195,11 +207,23 @@ class TestFailureHandling:
             measure.measure(python_child("import time; time.sleep(30)"), timeout_s=0.5)
 
     def test_sigterm_racing_alarm_still_kills_group_and_writes_report(self, tmp_path):
-        # Regression test: if SIGTERM hits _launcher right as ITIMER_REAL
-        # expires, SIGALRM must already be blocked/disarmed inside
-        # `except _Timeout:` so it cannot raise a second uncaught _Timeout and
-        # skip writing the result file.
-        import time
+        # Send SIGALRM during SIGTERM cleanup, where an expiring ITIMER_REAL
+        # would otherwise raise a second _Timeout and skip the report.
+        launcher_script = textwrap.dedent("""
+            import os
+            import signal
+            import sys
+            from perf import _launcher
+
+            kill_tree = _launcher._kill_tree
+
+            def alarm_during_cleanup(pid):
+                os.kill(os.getpid(), signal.SIGALRM)
+                kill_tree(pid)
+
+            _launcher._kill_tree = alarm_during_cleanup
+            raise SystemExit(_launcher.main(sys.argv))
+        """)
 
         pidfile = tmp_path / "child.pid"
         result_path = tmp_path / "rusage"
@@ -210,14 +234,78 @@ class TestFailureHandling:
             time.sleep(30)
             """
         )
-        proc = subprocess.Popen(measure.launcher_command(result_path, 0.08, child))
-        while not pidfile.exists():
-            time.sleep(0.005)
-        time.sleep(0.07)
-        proc.terminate()
-        assert proc.wait(timeout=5) == 0
-        reading = measure.read_reading(result_path, child)
-        assert reading.timed_out == 1
+        proc = subprocess.Popen(
+            [sys.executable, "-c", launcher_script, str(result_path), "60", *child],
+            cwd=Path(__file__).parent,
+        )
+        try:
+            wait_for_pidfile(pidfile, proc)
+            proc.terminate()
+            assert proc.wait(timeout=5) == 0
+            reading = measure.read_reading(result_path, child)
+            assert reading.timed_out == 1
+            with pytest.raises(ProcessLookupError):
+                os.kill(int(pidfile.read_text()), 0)
+        finally:
+            if proc.poll() is None:
+                measure.stop_launcher(proc)
+
+    def test_signal_after_wait4_reap_rejects_unknown_status(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        # Reproduce a signal handler interrupting after wait4 reaped the child
+        # but before its result was bound. Its actual exit status is lost.
+        launcher_script = textwrap.dedent("""
+            import os
+            import sys
+            from perf import _launcher
+
+            real_wait4 = os.wait4
+
+            def interrupted_wait4(pid, options):
+                real_wait4(pid, options)
+                raise _launcher._Timeout
+
+            os.wait4 = interrupted_wait4
+            raise SystemExit(_launcher.main(sys.argv))
+        """)
+
+        def raced_launcher(result_path, _timeout_s, argv):
+            return [sys.executable, "-c", launcher_script, str(result_path), "-", *argv]
+
+        monkeypatch.setattr(measure, "launcher_command", raced_launcher)
+        with pytest.raises(MeasurementError, match="exit status"):
+            measure.measure(
+                python_child("raise SystemExit(7)"),
+                cwd=Path(__file__).parent,
+                timeout_s=None,
+            )
+
+    def test_sigterm_with_no_timeout_reports_interruption(
+        self, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ):
+        pidfile = tmp_path / "child.pid"
+        real_popen = subprocess.Popen
+
+        class TerminatingPopen(real_popen):
+            def wait(self, timeout=None):  # type: ignore[override]
+                if timeout is None:
+                    wait_for_pidfile(pidfile, self)
+                    self.terminate()
+                return super().wait(timeout=timeout)
+
+        monkeypatch.setattr(subprocess, "Popen", TerminatingPopen)
+        with pytest.raises(MeasurementError, match="measurement was interrupted"):
+            measure.measure(
+                python_child(
+                    f"""
+                    import os, pathlib, time
+                    pathlib.Path({str(pidfile)!r}).write_text(str(os.getpid()))
+                    time.sleep(30)
+                    """
+                ),
+                timeout_s=None,
+            )
         with pytest.raises(ProcessLookupError):
             os.kill(int(pidfile.read_text()), 0)
 
@@ -231,16 +319,13 @@ class TestFailureHandling:
     def test_interrupting_measure_reaps_the_measured_process_group(
         self, tmp_path, monkeypatch: pytest.MonkeyPatch
     ):
-        import time
-
         pidfile = tmp_path / "child.pid"
         real_popen = subprocess.Popen
 
         class InterruptedPopen(real_popen):
             def wait(self, timeout=None):  # type: ignore[override]
                 if timeout is None:
-                    while not pidfile.exists():
-                        time.sleep(0.005)
+                    wait_for_pidfile(pidfile, self)
                     raise KeyboardInterrupt
                 return super().wait(timeout=timeout)
 

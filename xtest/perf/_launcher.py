@@ -36,7 +36,9 @@ One line of space-separated integers is written to ``<result-file>``::
     <timed_out> <exec_errno>
 
 ``maxrss_raw`` is passed through in whatever unit the platform uses; the caller
-normalizes it. ``floor_bytes`` is already bytes.
+normalizes it. ``floor_bytes`` is already bytes. ``status`` is -1 if a signal
+arrives after ``wait4`` reaps the child but before its exit status is saved;
+the caller must reject that reading.
 """
 
 import os
@@ -160,12 +162,15 @@ def main(argv: list[str]) -> int:
                 reaped = os.wait4(pid, 0)
             except ChildProcessError:
                 # Signal fired in the window after C wait4() reaped pid and
-                # before Python bound `reaped`: this launcher only ever spawns
-                # one child, so RUSAGE_CHILDREN holds that child's accounting.
+                # before Python bound `reaped`. The exit status is lost: use
+                # -1 so the caller rejects this measurement instead of
+                # treating a potentially failed command as successful. This
+                # launcher only spawns one child, so RUSAGE_CHILDREN still
+                # holds that child's accounting.
                 import resource
 
                 timed_out = False
-                reaped = (pid, 0, resource.getrusage(resource.RUSAGE_CHILDREN))
+                reaped = (pid, -1, resource.getrusage(resource.RUSAGE_CHILDREN))
     finally:
         # An alarm or stop signal can fire between wait4 returning and here.
         # That is not a timeout -- the child already exited on its own --
