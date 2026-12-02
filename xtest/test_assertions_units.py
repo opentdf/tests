@@ -329,7 +329,7 @@ def test_legacy_is_streamable_exception_still_rejects_pair():
     assert failure.value.reason == "ambiguous-member"
 
 
-def test_embedded_x5c_rejects_malformed_intermediate():
+def _self_signed_der() -> bytes:
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "test")])
     certificate = (
         x509.CertificateBuilder()
@@ -341,9 +341,11 @@ def test_embedded_x5c_rejects_malformed_intermediate():
         .not_valid_after(datetime.now(UTC) + timedelta(days=1))
         .sign(RSA_KEY, hashes.SHA256())
     )
-    leaf = base64.b64encode(
-        certificate.public_bytes(serialization.Encoding.DER)
-    ).decode()
+    return certificate.public_bytes(serialization.Encoding.DER)
+
+
+def test_embedded_x5c_rejects_malformed_intermediate():
+    leaf = base64.b64encode(_self_signed_der()).decode()
     manifest = _manifest("4.3.0")
     assertion = manifest["assertions"][1]
     claims = assertions.parse_jws(assertion["binding"]["signature"]).claims
@@ -356,3 +358,54 @@ def test_embedded_x5c_rejects_malformed_intermediate():
             legacy=False,
         )
     assert failure.value.reason == "invalid-embedded-key"
+
+
+@pytest.mark.parametrize("utility", [False, True], ids=["verifier", "assert_bound"])
+def test_embedded_x5c_rejects_unsupported_leaf_public_key(utility: bool):
+    der = _self_signed_der()
+    # Replace the rsaEncryption SPKI OID (1.2.840.113549.1.1.1) with an unknown OID
+    # so DER parsing succeeds and leaf.public_key() raises UnsupportedAlgorithm.
+    rsa_oid = bytes.fromhex("06092a864886f70d010101")
+    unknown_oid = bytes.fromhex("06092a864886f70d01017f")
+    assert der.count(rsa_oid) == 1
+    leaf = base64.b64encode(der.replace(rsa_oid, unknown_oid, 1)).decode()
+
+    manifest = _manifest("4.3.0")
+    assertion = manifest["assertions"][1]
+    claims = assertions.parse_jws(assertion["binding"]["signature"]).claims
+    assertion["binding"]["signature"] = _sign("RS256", claims, {"x5c": [leaf]})
+
+    if utility:
+        with pytest.raises(AssertionError, match="reason=invalid-embedded-key:"):
+            assertions.assert_bound(manifest, _expected(manifest), KEYS)
+    else:
+        with pytest.raises(assertions.AssertionFailure) as failure:
+            assertions.verify_assertion_binding(
+                assertion,
+                assertions.VerificationKey("RS256", RSA_KEY.public_key()),
+                hashlib.sha256(b"one").digest() + hashlib.sha256(b"two").digest(),
+                legacy=False,
+            )
+        assert failure.value.reason == "invalid-embedded-key"
+
+
+@pytest.mark.parametrize("use_keys", [True, False], ids=["keyed", "unkeyed"])
+def test_assert_bound_rejects_case_variant_member_names(use_keys: bool):
+    manifest = _manifest("4.3.0")
+    if not use_keys:
+        # Keep only the HS256 assertion so the unkeyed path exercises the
+        # binding check rather than failing the HS256-only check first.
+        manifest["assertions"] = [manifest["assertions"][0]]
+    assertion = manifest["assertions"][0]
+    assertion["ID"] = assertion["id"]
+    h = assertions.assertion_hash(assertion)
+    claims = {
+        "assertionHash": h,
+        "assertionSig": assertions.assertion_sig(manifest, h),
+    }
+    assertion["binding"]["signature"] = _sign("HS256", claims)
+
+    with pytest.raises(AssertionError, match="reason=ambiguous-member:"):
+        assertions.assert_bound(
+            manifest, _expected(manifest), KEYS if use_keys else None
+        )

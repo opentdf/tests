@@ -10,7 +10,7 @@ from typing import Any, Literal
 
 import rfc8785
 from cryptography import x509
-from cryptography.exceptions import InvalidSignature
+from cryptography.exceptions import InvalidSignature, UnsupportedAlgorithm
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
@@ -556,6 +556,11 @@ def assert_bound(
         )
 
     for id, raw in written.items():
+        try:
+            _check_assertion_names(raw)
+            check_ijson(raw)
+        except AssertionFailure as e:
+            raise AssertionError(f"assertion {id!r}: {e}") from e
         key = keys.keys.get(id) if keys else None
         if key:
             if key.alg == "HS256":
@@ -724,7 +729,13 @@ def _x5c_identity(x5c: Any) -> tuple[Any, ...]:
         ) from None
     # Only the leaf's public key is compared. No chain is built or validated,
     # so this does not establish certificate validity.
-    return _public_key_identity(leaf.public_key())
+    try:
+        public_key = leaf.public_key()
+    except (ValueError, UnsupportedAlgorithm) as e:
+        raise AssertionFailure(
+            "invalid-embedded-key", f"x5c leaf public key is invalid: {e}"
+        ) from None
+    return _public_key_identity(public_key)
 
 
 def _check_embedded_keys(header: dict[str, Any], key: VerificationKey) -> None:
