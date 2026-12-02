@@ -101,8 +101,46 @@ class AssertionFailure(Exception):
         self.detail = detail
 
 
-#: Modelled member names per level (spec 3.2). No other level is checked.
-MANIFEST_NAMES = ("assertions",)
+#: Modelled member names per level (spec 3.2).
+MANIFEST_NAMES = (
+    "assertions",
+    "encryptionInformation",
+    "payload",
+    "schemaVersion",
+    "tdf_spec_version",
+)
+PAYLOAD_NAMES = (
+    "type",
+    "url",
+    "protocol",
+    "mimeType",
+    "isEncrypted",
+    "tdf_spec_version",
+)
+ENCRYPTION_NAMES = ("type", "policy", "keyAccess", "method", "integrityInformation")
+KEY_ACCESS_NAMES = (
+    "type",
+    "url",
+    "protocol",
+    "wrappedKey",
+    "policyBinding",
+    "encryptedMetadata",
+    "kid",
+    "sid",
+    "schemaVersion",
+    "ephemeralPublicKey",
+)
+POLICY_BINDING_NAMES = ("alg", "hash")
+METHOD_NAMES = ("algorithm", "iv", "isStreamable")
+INTEGRITY_NAMES = (
+    "rootSignature",
+    "segmentHashAlg",
+    "segmentSizeDefault",
+    "encryptedSegmentSizeDefault",
+    "segments",
+)
+ROOT_SIGNATURE_NAMES = ("alg", "sig")
+SEGMENT_NAMES = ("hash", "segmentSize", "encryptedSegmentSize")
 ASSERTION_NAMES = ("id", "type", "scope", "appliesToState", "statement", "binding")
 STATEMENT_NAMES = ("format", "schema", "value")
 BINDING_NAMES = ("method", "signature", "bdo")
@@ -119,6 +157,12 @@ def _fold(c: str) -> str:
     return _NON_ASCII_FOLDS.get(c, c)
 
 
+def _same_fold(left: str, right: str) -> bool:
+    return len(left) == len(right) and all(
+        _fold(a) == _fold(b) for a, b in zip(left, right, strict=True)
+    )
+
+
 def is_case_variant(name: str, modelled: str) -> bool:
     """True when ``name`` is a case variant of the ASCII name ``modelled``.
 
@@ -127,11 +171,7 @@ def is_case_variant(name: str, modelled: str) -> bool:
     case folding, ``str.lower``, or Java's ``equalsIgnoreCase``: those also
     match names such as ``ıd`` or ``ﬆatement``, which Go's decoder does not.
     """
-    return (
-        name != modelled
-        and len(name) == len(modelled)
-        and all(_fold(n) == m.lower() for n, m in zip(name, modelled, strict=True))
-    )
+    return name != modelled and _same_fold(name, modelled)
 
 
 def _object_without_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -208,14 +248,35 @@ def check_ijson(value: Any) -> None:
                 check_ijson(element)
 
 
-def _check_names(obj: dict[str, Any], modelled: tuple[str, ...], level: str) -> None:
+def _check_names(
+    obj: dict[str, Any],
+    modelled: tuple[str, ...],
+    level: str,
+    *,
+    allow_is_streamable: bool = False,
+) -> None:
+    seen: list[str] = []
     for name in obj:
+        for previous in seen:
+            if is_case_variant(name, previous):
+                raise AssertionFailure(
+                    "ambiguous-member",
+                    f"{level} members {name!r} and {previous!r} are case variants",
+                )
+        seen.append(name)
         for m in modelled:
+            if allow_is_streamable and name == "IsStreamable" and m == "isStreamable":
+                continue
             if is_case_variant(name, m):
                 raise AssertionFailure(
                     "ambiguous-member",
                     f"{level} member {name!r} is a case variant of {m!r}",
                 )
+
+
+def _check_level(value: Any, modelled: tuple[str, ...], level: str) -> None:
+    if isinstance(value, dict):
+        _check_names(value, modelled, level)
 
 
 def _check_assertion_names(a: dict[str, Any]) -> None:
@@ -247,14 +308,39 @@ def parse_assertion(raw: str | bytes) -> dict[str, Any]:
 def parse_manifest(raw: str | bytes) -> dict[str, Any]:
     """The manifest-level Section 3 parse step (step 1 of spec Section 8).
 
-    Duplicate members anywhere in the manifest; case variants at the root and
-    in each assertion, ``statement``, and ``binding`` object; I-JSON inside
-    each assertion object. Nothing else about the manifest is checked.
+    Duplicate members anywhere in the manifest; case variants at each modelled
+    level from spec 3.2; I-JSON inside each assertion object. Other manifest
+    validation is outside this parse step.
     """
     m = loads_strict(raw)
     if not isinstance(m, dict):
         raise AssertionFailure("invalid-json", "a manifest must be a JSON object")
     _check_names(m, MANIFEST_NAMES, "manifest")
+    _check_level(m.get("payload"), PAYLOAD_NAMES, "payload")
+    encryption = m.get("encryptionInformation")
+    if isinstance(encryption, dict):
+        _check_names(encryption, ENCRYPTION_NAMES, "encryptionInformation")
+        key_access = encryption.get("keyAccess")
+        if isinstance(key_access, list):
+            for kao in key_access:
+                if isinstance(kao, dict):
+                    _check_names(kao, KEY_ACCESS_NAMES, "keyAccess")
+                    _check_level(
+                        kao.get("policyBinding"), POLICY_BINDING_NAMES, "policyBinding"
+                    )
+        method = encryption.get("method")
+        if isinstance(method, dict):
+            _check_names(method, METHOD_NAMES, "method", allow_is_streamable=True)
+        integrity = encryption.get("integrityInformation")
+        if isinstance(integrity, dict):
+            _check_names(integrity, INTEGRITY_NAMES, "integrityInformation")
+            _check_level(
+                integrity.get("rootSignature"), ROOT_SIGNATURE_NAMES, "rootSignature"
+            )
+            segments = integrity.get("segments")
+            if isinstance(segments, list):
+                for segment in segments:
+                    _check_level(segment, SEGMENT_NAMES, "segment")
     listed = m.get("assertions")
     objects = (
         [a for a in listed if isinstance(a, dict)] if isinstance(listed, list) else []
@@ -632,9 +718,11 @@ def _x5c_identity(x5c: Any) -> tuple[Any, ...]:
         )
     try:
         leaf = x509.load_der_x509_certificate(base64.b64decode(x5c[0], validate=True))
+        for certificate in x5c[1:]:
+            x509.load_der_x509_certificate(base64.b64decode(certificate, validate=True))
     except ValueError:
         raise AssertionFailure(
-            "invalid-embedded-key", "x5c leaf is not a base64 DER certificate"
+            "invalid-embedded-key", "x5c entry is not a base64 DER certificate"
         ) from None
     # Only the leaf's public key is compared. No chain is built or validated,
     # so nothing here says the certificate is valid (spec 6.2).

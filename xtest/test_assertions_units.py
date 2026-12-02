@@ -13,11 +13,14 @@ import hashlib
 import hmac
 import json
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
+from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
+from cryptography.x509.oid import NameOID
 
 import assertions
 
@@ -284,3 +287,72 @@ def test_embedded_jwk_validation(
         with pytest.raises(assertions.AssertionFailure) as failure:
             verify()
         assert failure.value.reason == reason
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        '{"SchemaVersion":"4.3.0"}',
+        '{"payload":{"URL":"https://example.com"}}',
+        '{"encryptionInformation":{"Policy":{}}}',
+        '{"encryptionInformation":{"keyAccess":[{"WrappedKey":"x"}]}}',
+        '{"encryptionInformation":{"keyAccess":[{"policyBinding":{"Hash":"x"}}]}}',
+        '{"encryptionInformation":{"method":{"Algorithm":"x"}}}',
+        '{"encryptionInformation":{"integrityInformation":{"Segments":[]}}}',
+        '{"encryptionInformation":{"integrityInformation":{"rootSignature":{"Sig":"x"}}}}',
+        '{"encryptionInformation":{"integrityInformation":{"segments":[{"Hash":"x"}]}}}',
+        '{"assertions":[{"ID":"x"}]}',
+    ],
+)
+def test_manifest_rejects_modelled_case_variants(raw: str):
+    with pytest.raises(assertions.AssertionFailure) as failure:
+        assertions.parse_manifest(raw)
+    assert failure.value.reason == "ambiguous-member"
+
+
+@pytest.mark.parametrize("name", ["Extra", "\u212a"])
+def test_manifest_rejects_case_variant_pairs(name: str):
+    original = "extra" if name == "Extra" else "k"
+    with pytest.raises(assertions.AssertionFailure) as failure:
+        assertions.parse_manifest(json.dumps({original: 1, name: 2}))
+    assert failure.value.reason == "ambiguous-member"
+
+
+def test_legacy_is_streamable_exception_still_rejects_pair():
+    assertions.parse_manifest(
+        '{"encryptionInformation":{"method":{"IsStreamable":true}}}'
+    )
+    with pytest.raises(assertions.AssertionFailure) as failure:
+        assertions.parse_manifest(
+            '{"encryptionInformation":{"method":{"IsStreamable":true,"isStreamable":false}}}'
+        )
+    assert failure.value.reason == "ambiguous-member"
+
+
+def test_embedded_x5c_rejects_malformed_intermediate():
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "test")])
+    certificate = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(RSA_KEY.public_key())
+        .serial_number(1)
+        .not_valid_before(datetime.now(UTC))
+        .not_valid_after(datetime.now(UTC) + timedelta(days=1))
+        .sign(RSA_KEY, hashes.SHA256())
+    )
+    leaf = base64.b64encode(
+        certificate.public_bytes(serialization.Encoding.DER)
+    ).decode()
+    manifest = _manifest("4.3.0")
+    assertion = manifest["assertions"][1]
+    claims = assertions.parse_jws(assertion["binding"]["signature"]).claims
+    assertion["binding"]["signature"] = _sign("RS256", claims, {"x5c": [leaf, "%%%"]})
+    with pytest.raises(assertions.AssertionFailure) as failure:
+        assertions.verify_assertion_binding(
+            assertion,
+            assertions.VerificationKey("RS256", RSA_KEY.public_key()),
+            hashlib.sha256(b"one").digest() + hashlib.sha256(b"two").digest(),
+            legacy=False,
+        )
+    assert failure.value.reason == "invalid-embedded-key"
