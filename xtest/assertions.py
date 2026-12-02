@@ -61,15 +61,14 @@ def load_verification_keys(path: Path | str) -> AssertionVerificationKeys:
     return AssertionVerificationKeys.model_validate_json(Path(path).read_text())
 
 
-#### PARSING (spec Section 3 of the ZTDF assertions contract, DSPX-5519)
+#### ASSERTION PARSING
 #
-# A reference reader for the parts of the contract every SDK must agree on:
-# the strict JSON profile, case variants of modelled member names, the exact
-# `id`, the hash input, the binding form, and (below, after BINDING CHECKS)
-# single-assertion binding verification. The DSPX-5520 shared vectors in
-# vectors/assertions-phase0.json are checked against it.
+# Reference parsing shared by the assertion hash and binding verifier: strict
+# JSON, case-sensitive modelled member names, exact assertion IDs, and binding
+# form checks. The verifier below checks a parsed assertion against a selected
+# key.
 
-#: The spec Section 9 failure reasons that Phase 0 readers report.
+#: Reason codes for assertion parsing and binding failures.
 REASONS = frozenset(
     {
         "invalid-json",
@@ -91,7 +90,7 @@ REASONS = frozenset(
 
 
 class AssertionFailure(Exception):
-    """A manifest or assertion fails a contract check with one Section 9 reason."""
+    """A manifest or assertion fails a check with one of the reason codes."""
 
     def __init__(self, reason: str, detail: str) -> None:
         if reason not in REASONS:
@@ -101,7 +100,7 @@ class AssertionFailure(Exception):
         self.detail = detail
 
 
-#: Modelled member names per level (spec 3.2).
+#: Member names checked for case variants at each manifest and assertion level.
 MANIFEST_NAMES = (
     "assertions",
     "encryptionInformation",
@@ -228,7 +227,7 @@ def _check_text(text: str, what: str) -> None:
 
 
 def check_ijson(value: Any) -> None:
-    """Reject what RFC 7493 (I-JSON) forbids inside an assertion (spec 3.1).
+    """Reject values forbidden by RFC 7493 (I-JSON) inside an assertion.
 
     Surrogate code points (lone surrogates; a valid escaped pair has already
     been combined into one code point), Unicode noncharacters, and numbers
@@ -291,7 +290,7 @@ def _check_assertion_names(a: dict[str, Any]) -> None:
 
 
 def parse_assertion(raw: str | bytes) -> dict[str, Any]:
-    """Spec Section 3 parsing of one assertion wire object's JSON text.
+    """Parse one assertion from its JSON wire representation.
 
     Duplicate members anywhere, case variants at the assertion, ``statement``,
     and ``binding`` levels, then I-JSON. Does not check ``id``; see
@@ -306,10 +305,10 @@ def parse_assertion(raw: str | bytes) -> dict[str, Any]:
 
 
 def parse_manifest(raw: str | bytes) -> dict[str, Any]:
-    """The manifest-level Section 3 parse step (step 1 of spec Section 8).
+    """Parse a manifest before checking individual assertion bindings.
 
     Duplicate members anywhere in the manifest; case variants at each modelled
-    level from spec 3.2; I-JSON inside each assertion object. Other manifest
+    object level; I-JSON inside each assertion object. Other manifest
     validation is outside this parse step.
     """
     m = loads_strict(raw)
@@ -353,7 +352,7 @@ def parse_manifest(raw: str | bytes) -> dict[str, Any]:
 
 
 def assertion_id(a: dict[str, Any]) -> str:
-    """The exact ``id`` (spec 3.3): a nonempty string, never trimmed or folded."""
+    """Return the exact ``id``: a nonempty string, never trimmed or folded."""
     identifier = a.get("id")
     if not isinstance(identifier, str) or not identifier:
         raise AssertionFailure(
@@ -363,7 +362,7 @@ def assertion_id(a: dict[str, Any]) -> str:
 
 
 def check_statement(a: dict[str, Any]) -> None:
-    """**Proposed** statement typing (spec 2.2). Not a Phase 0 check.
+    """Check statement types separately from binding verification.
 
     ``statement`` must be an object whose ``value`` is a string or an object.
     """
@@ -377,7 +376,7 @@ def check_statement(a: dict[str, Any]) -> None:
 
 
 def binding_form(a: dict[str, Any]) -> Literal["jws"]:
-    """The binding form (spec 5.1); only the JWS form is supported.
+    """Identify the binding form; only JWS signatures are supported.
 
     The form follows from which of ``signature`` and ``bdo`` are present,
     before ``method`` is looked at.
@@ -495,12 +494,12 @@ def verify_jws_signature(jws: Jws, key: AssertionKey) -> None:
 
 
 def assertion_hash(assertion: dict[str, Any] | str | bytes) -> str:
-    """``assertionHash`` for ``assertion``: spec Section 4.1.
+    """Compute ``assertionHash`` for an assertion.
 
     Lowercase hex SHA-256 of the RFC 8785 (JCS) form of the assertion as
     received, minus only its top-level ``binding``. Raw JSON text is parsed
-    under spec Section 3 first (see ``parse_assertion``); a dict, such as an
-    element of ``tdfs.manifest_json``, is taken as already parsed.
+    with ``parse_assertion`` first; a dict, such as an element of
+    ``tdfs.manifest_json``, is taken as already parsed.
     """
     a = parse_assertion(assertion) if isinstance(assertion, str | bytes) else assertion
     unbound = {k: _as_doubles(v) for k, v in a.items() if k != "binding"}
@@ -508,7 +507,7 @@ def assertion_hash(assertion: dict[str, Any] | str | bytes) -> str:
 
 
 def bound_assertion_sig(aggregate: bytes, hash_hex: str, legacy: bool) -> str:
-    """The ``assertionSig`` claim (spec 5.3) binding ``hash_hex`` to a payload.
+    """Build the ``assertionSig`` claim binding ``hash_hex`` to a payload.
 
     ``aggregate`` is the concatenated, base64-decoded segment hashes. The
     assertion hash is appended as its 32 raw bytes, or as its 64 hex
@@ -595,17 +594,16 @@ def assert_bound(
         )
 
 
-#### REFERENCE VERIFIER (spec Section 8, steps 3.3 to 3.9)
+#### REFERENCE BINDING VERIFIER
 #
-# Verifies one parsed assertion against a key that key selection (spec 6.1)
-# has already chosen. Embedded keys only ever have to match that key; the
-# signature is always checked with it, and `kid`, `jku`, and `x5u` are never
-# consulted.
+# Verifies one parsed assertion against an already selected key. Embedded keys
+# must match that key. The signature is checked with it; `kid`, `jku`, and
+# `x5u` are never consulted.
 
-#: The algorithms every Phase 0 reader supports (spec 7). ES256 is Phase 1.
+#: Supported JWS signature algorithms; ES256 is not implemented here.
 SUPPORTED_ALGORITHMS = ("RS256", "HS256")
 
-#: JWK members that only a private or symmetric key has (RFC 7518 Section 6).
+#: JWK members that contain private or symmetric key material.
 PRIVATE_JWK_MEMBERS = ("d", "p", "q", "dp", "dq", "qi", "oth")
 
 
@@ -725,7 +723,7 @@ def _x5c_identity(x5c: Any) -> tuple[Any, ...]:
             "invalid-embedded-key", "x5c entry is not a base64 DER certificate"
         ) from None
     # Only the leaf's public key is compared. No chain is built or validated,
-    # so nothing here says the certificate is valid (spec 6.2).
+    # so this does not establish certificate validity.
     return _public_key_identity(leaf.public_key())
 
 
@@ -775,10 +773,10 @@ def _check_signature(
 def verify_assertion_binding(
     a: dict[str, Any], key: VerificationKey, aggregate: bytes, legacy: bool
 ) -> None:
-    """Spec Section 8 steps 3.3 to 3.9 for one parsed assertion.
+    """Verify one parsed assertion's JWS signature and payload binding.
 
     ``key`` is the already-selected key, ``aggregate`` the decoded aggregate
-    hash, and ``legacy`` the SDK's legacy-encoding decision (spec 5.4).
+    hash, and ``legacy`` selects the older hex-text assertion hash encoding.
     Raises ``AssertionFailure`` with the first failing step's reason.
     """
     binding_form(a)
