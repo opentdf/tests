@@ -57,7 +57,7 @@ on:
         required: false
         type: boolean
         default: false
-        description: "Run 2.1 GiB ZIP64 boundary tests (one runner per encrypting SDK, up to the job's 90m timeout each)."
+        description: "Run 2.1 GiB (`medium` / `-m zip64`) large-payload and ZIP64 boundary suites (one runner per encrypting SDK, up to the job's 120m timeout each)."
       force-supports:
         required: false
         type: string
@@ -712,15 +712,29 @@ jobs:
         working-directory: otdftests/xtest
       - name: Install the NFS client for test_nfsmount.py
         run: command -v mount.nfs >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q nfs-common; }
-      - name: Validate xtest helper library (tests of the test harness and its utilities)
-        if: ${{ !inputs }}
+      # Serial (no -n / --dist) on purpose: harness self-tests and per-SDK
+      # controls that sample process RSS or scratch disk cannot share the
+      # runner with concurrent xdist workers.
+      - name: Validate xtest helper library and serial SDK controls
         run: |-
-          uv run pytest --html=test-results/helper-${FOCUS_SDK}-${PLATFORM_TAG}.html --self-contained-html --sdks-encrypt "${ENCRYPT_SDK}" -m harness
+          skip_flag=()
+          [[ "$SKIP_RELEASED_PAIRS" == "true" ]] && skip_flag=(--skip-released-pairs)
+          uv run --frozen --no-build pytest -ra -v \
+            "--html=test-results/helper-${FOCUS_SDK}-${PLATFORM_TAG}.html" \
+            --self-contained-html \
+            --audit-log-dir test-results/audit-logs \
+            --sdks-encrypt "${ENCRYPT_SDK}" \
+            --focus "$FOCUS_SDK" \
+            "${skip_flag[@]}" \
+            -m harness
         working-directory: otdftests/xtest
         env:
+          PLATFORM_DIR: "../../${{ steps.run-platform.outputs.platform-working-dir }}"
+          SCHEMA_FILE: "manifest.schema.json"
           PLATFORM_TAG: ${{ matrix.platform-tag }}
           OTDFCTL_HEADS: ${{ steps.configure-go.outputs.heads }}
           OTDFCTL_TAG: ${{ steps.configure-go.outputs.selected-tag }}
+          PLATFORM_LOG_FILE: "../../${{ steps.run-platform.outputs.platform-log-file }}"
 
       - name: Validate otdf-local integration tests
         if: ${{ !inputs }}
@@ -1233,7 +1247,8 @@ jobs:
           path: ${{ steps.run-platform.outputs.platform-log-file }}
           if-no-files-found: ignore
 
-  # ZIP64 boundary conformance at 2.1 GiB (DSPX-4592).
+  # 2.1 GiB (`medium` / `-m zip64`) suites: ZIP64 boundary conformance
+  # (DSPX-4592) and bounded multi-GiB SDK controls.
   #
   # ZIP central-directory offsets and sizes are 32-bit *unsigned* on the wire.
   # A reader that widens one with a signed read sees anything at or above 2**31
@@ -1242,14 +1257,16 @@ jobs:
   # window, [2**31, 2**32), and nothing in this suite reached it: `--large` is
   # 5 GiB, which steps straight over.
   #
-  # So this job runs one size, `medium` (2.1 GiB), and only that size. Anything
-  # smaller does not make it cheaper, it makes it vacuous --
-  # test_zip64.py asserts that an offset actually landed in the window rather
-  # than skipping, precisely so a mis-sized payload fails instead of passing.
+  # So this job runs one size, `medium` (2.1 GiB), and selects every `-m zip64`
+  # suite against it. Anything smaller does not make it cheaper, it makes it
+  # vacuous -- test_zip64.py asserts that an offset actually landed in the
+  # window rather than skipping, precisely so a mis-sized payload fails instead
+  # of passing. Other serial multi-GiB controls declare `pytest.mark.zip64` to
+  # share this runner and `/mnt` scratch volume without adding workflow steps.
   #
-  # Never on pull requests: an hour of multi-GiB IO per SDK is too slow for a PR gate.
+  # Never on pull requests: multi-GiB IO per SDK is too slow for a PR gate.
   zip64:
-    timeout-minutes: 90
+    timeout-minutes: 120
     runs-on: ubuntu-latest
     needs: resolve-versions
     # Nightly cron only, matching bench. The Mon/Wed and weekly crons would
@@ -1288,10 +1305,12 @@ jobs:
       - name: Reclaim disk and stage a scratch volume
         id: scratch
         env:
-          # ~6.5 GiB of fixtures plus headroom for the second cached ciphertext
-          # a target_mode renegotiation produces. Below this the job fails 40
-          # minutes in, on a write, with no indication that disk was the cause.
-          ZIP64_MIN_SCRATCH_GIB: "10"
+          # ~6.5 GiB of live test_zip64 fixtures (plaintext, cached ciphertext,
+          # decrypt output) plus headroom for a second negotiated-mode cached
+          # ciphertext and transient scratch used by other `-m zip64` suites.
+          # Below this the job fails mid-run on a write, with no indication
+          # that disk was the cause.
+          ZIP64_MIN_SCRATCH_GIB: "14"
         run: |-
           # Toolchains this job does not use. Removing them buys ~25 GiB on the
           # workspace volume, which the platform containers and three SDK
@@ -1481,13 +1500,17 @@ jobs:
         run: uv sync --locked --no-build
         working-directory: otdftests/xtest
 
-      # Deliberately serial: no -n / --dist. Three concurrent workers each
-      # holding a 2.1 GiB plaintext, ciphertext and decrypt output would
-      # exhaust the scratch volume long before the last cell.
+      # Deliberately serial: no -n / --dist. Concurrent workers holding
+      # 2.1 GiB plaintexts, ciphertexts and decrypt outputs would exhaust the
+      # scratch volume and perturb memory/scratch measurements.
+      #
+      # Runtime heap overrides are NOT set here: test_zip64.py scopes its own
+      # JVM/Node headroom via a module fixture so other `-m zip64` suites see
+      # unmodified CLI memory limits.
       #
       # Note: `--skip-released-pairs` is not present, since these overnight jobs explicitly
       # exist to find bugs in releases.
-      - name: Run ZIP64 boundary tests
+      - name: Run 2.1 GiB suites
         id: zip64
         run: |-
           uv run --frozen --no-build pytest -ra -v \
@@ -1508,38 +1531,30 @@ jobs:
           OTDFCTL_HEADS: ${{ steps.configure-go.outputs.heads }}
           OTDFCTL_TAG: ${{ steps.configure-go.outputs.selected-tag }}
           # Nothing here requests the audit-log fixture, and a rewrap audit
-          # event says nothing about the container's ZIP encoding.
+          # event says nothing about large-payload container framing or IO.
           DISABLE_AUDIT_ASSERTIONS: "1"
           # Multi-GiB fixtures go on the runner's large ephemeral volume, not
           # the workspace disk.
           XT_TMP_DIR: /mnt/xtest-tmp
-          # The java shim pipes CLI stdout to a file with no -Xmx, and the js
-          # shim runs the CLI's node bin directly. Both runtimes honour these
-          # automatically, so the headroom is set here rather than by editing
-          # the shims. If a shim turns out to buffer the whole payload rather
-          # than stream it, that is a finding for the SDK, not a reason to
-          # shrink the payload.
-          JAVA_TOOL_OPTIONS: -Xmx6g
-          NODE_OPTIONS: --max-old-space-size=8192
 
-      # A green job whose tests were all skipped is the exact failure mode this
-      # ticket exists to close, and it is invisible in the job status. Parse
+      # A green job whose tests were all skipped is the exact failure mode
+      # DSPX-4592 exists to close, and it is invisible in the job status. Parse
       # the junit XML rather than grepping the log: a skipped cell and a cell
       # that printed the word "skipped" are different things.
       #
-      # The bar is a count, not "at least one". This runner encrypts once and
-      # decrypts with all three SDKs, so a healthy run is three cells; a floor
-      # of one passes when two of the three decryptors quietly stopped being
-      # exercised, which is the same erosion in slower motion.
-      - name: Confirm the ZIP64 cells actually ran
+      # Checked per module so adding another `-m zip64` suite cannot satisfy
+      # test_zip64's three-decryptor floor, and any added suite is held to
+      # executing at least one cell too.
+      - name: Confirm the 2.1 GiB cells actually ran
         if: success() || failure()
         working-directory: otdftests/xtest
         env:
           ZIP64_SDK: ${{ matrix.sdk }}
-          # One cell per decrypting SDK. Raise this alongside --sdks-decrypt.
+          # One test_zip64 cell per decrypting SDK. Raise alongside --sdks-decrypt.
           ZIP64_MIN_CELLS: "3"
         run: |-
           python3 - <<'PY'
+          import collections
           import os
           import sys
           import xml.etree.ElementTree as ET
@@ -1548,39 +1563,55 @@ jobs:
           minimum = int(os.environ["ZIP64_MIN_CELLS"])
           path = f"test-results/zip64-{sdk}.xml"
           try:
-              cases = ET.parse(path).getroot().iter("testcase")
+              cases = list(ET.parse(path).getroot().iter("testcase"))
           except (OSError, ET.ParseError) as e:
               sys.exit(f"::error::cannot read {path}: {e}")
 
-          ran, xfailed, skipped = [], [], []
+          by_mod: dict[str, dict[str, list[str]]] = collections.defaultdict(
+              lambda: {"ran": [], "xfailed": [], "skipped": []}
+          )
           for c in cases:
-              name = f"{c.get('classname')}::{c.get('name')}"
+              classname = c.get("classname") or "<unknown>"
+              mod = classname.split(".", 1)[0]
+              name = f"{classname}::{c.get('name')}"
               s = c.find("skipped")
               if s is None:
-                  ran.append(name)
+                  by_mod[mod]["ran"].append(name)
               elif s.get("type") == "pytest.xfail":
-                  xfailed.append(name)
+                  by_mod[mod]["xfailed"].append(name)
               else:
-                  skipped.append(name)
+                  by_mod[mod]["skipped"].append(name)
 
-          print(f"{len(ran)} ran, {len(xfailed)} xfailed, {len(skipped)} skipped")
-          for n in xfailed:
-              print(f"  xfail:   {n}")
-          for n in skipped:
-              print(f"  skipped: {n}")
-
-          # Only `ran` counts. test_zip64.py now asserts the reader failure
-          # inline instead of marking the node xfail, so an xfail here is no
-          # longer the expected shape of a pre-fix decryptor -- it is some
-          # other cell opting out, and opting out is what this step exists to
-          # catch. skip_chunky_skew can still produce genuine skips.
-          if len(ran) < minimum:
-              sys.exit(
-                  f"::error::only {len(ran)} of {minimum} expected ZIP64 cells "
-                  f"executed ({len(xfailed)} xfailed, {len(skipped)} skipped, "
-                  "listed above). A job this green because cells declined to "
-                  "run says nothing about the 2-4 GiB band."
+          for mod, buckets in sorted(by_mod.items()):
+              print(
+                  f"{mod}: {len(buckets['ran'])} ran, "
+                  f"{len(buckets['xfailed'])} xfailed, "
+                  f"{len(buckets['skipped'])} skipped"
               )
+              for n in buckets["xfailed"]:
+                  print(f"  xfail:   {n}")
+              for n in buckets["skipped"]:
+                  print(f"  skipped: {n}")
+
+          # Only `ran` counts. test_zip64.py asserts the reader failure inline
+          # instead of marking the node xfail, so an xfail here is some cell
+          # opting out rather than a confirmed ZIP64 prediction.
+          z64 = by_mod["test_zip64"]
+          if len(z64["ran"]) < minimum:
+              sys.exit(
+                  f"::error::test_zip64 executed only {len(z64['ran'])} of "
+                  f"{minimum} expected cells ({len(z64['xfailed'])} xfailed, "
+                  f"{len(z64['skipped'])} skipped, listed above). A job this "
+                  "green because cells declined to run says nothing about the "
+                  "2-4 GiB band."
+              )
+          for mod, buckets in sorted(by_mod.items()):
+              if mod != "test_zip64" and not buckets["ran"]:
+                  sys.exit(
+                      f"::error::{mod} collected under -m zip64 executed 0 "
+                      f"cells ({len(buckets['xfailed'])} xfailed, "
+                      f"{len(buckets['skipped'])} skipped)."
+                  )
           PY
 
       - name: Upload ZIP64 results

@@ -45,13 +45,12 @@ jobs:
           uv run ruff format --check .
           uv run pyright
         working-directory: xtest
-      # Offline tests for the harnesses whose own correctness gates a nightly
-      # job: the benchmark statistics, measurement and CLI command builders,
-      # the encryption fixture cache, the ZIP64 central-directory parser, and
-      # the sparse store and its HTTP and NFS front ends.
-      # No platform and no SDK builds required, so the part that has to be
-      # *correct* is checked on every PR rather than only when the nightly runs.
-      # In CI, a host that cannot mount fails instead of skipping these tests.
+      # Offline tests for xtest's harnesses, fixtures, and container parsers
+      # (`*_units.py`, selected by `-m units`). No platform and no SDK builds
+      # are required, so the machinery that nightly and integration jobs rely
+      # on is checked on every PR rather than only when a scheduled run fires.
+      # Adding a new `*_units.py` file requires no workflow edit here.
+      # In CI, a host that cannot mount fails instead of skipping NFS tests.
       #
       # -m units still collects every module, so conftest.py's tier check
       # fails this step for any test the xtest.yml steps would not select.

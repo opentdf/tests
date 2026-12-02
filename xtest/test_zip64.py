@@ -18,6 +18,7 @@ rest of the suite up to multi-GiB payloads.
 
 import filecmp
 import logging
+import os
 import subprocess
 from pathlib import Path
 
@@ -35,6 +36,26 @@ logger = logging.getLogger(__name__)
 # fixture, and it is not autouse -- but it states the intent: this module tests
 # the container encoding, and a rewrap audit event says nothing about that.
 pytestmark = [pytest.mark.zip64, pytest.mark.no_audit_logs]
+
+
+def apply_runtime_headroom(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Give the Java and Node CLI shims heap headroom while testing ZIP64 offsets.
+
+    The Java shim pipes CLI stdout to a file with no ``-Xmx``, and the JS shim
+    runs the CLI's Node bin directly. Kept on this module rather than in the CI
+    step's environment so other ``zip64``-tier suites (such as bounded-memory
+    streaming controls) run against unmodified runtime limits. Caller-supplied
+    values win when already set.
+    """
+    if "JAVA_TOOL_OPTIONS" not in os.environ:
+        monkeypatch.setenv("JAVA_TOOL_OPTIONS", "-Xmx6g")
+    if "NODE_OPTIONS" not in os.environ:
+        monkeypatch.setenv("NODE_OPTIONS", "--max-old-space-size=8192")
+
+
+@pytest.fixture(autouse=True)
+def _zip64_runtime_headroom(monkeypatch: pytest.MonkeyPatch) -> None:
+    apply_runtime_headroom(monkeypatch)
 
 
 def _assert_reaches_the_window(
