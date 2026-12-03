@@ -15,6 +15,8 @@ consumer that counts it and keeps only bounded evidence:
 - :class:`Validator` checks decrypted output against the generator by position.
 - :func:`run` runs one CLI invocation under a :class:`Budget`, recording wall
   time, CPU time, peak RSS and peak scratch use.
+- :func:`probe` finds which of a FIFO and a regular file each CLI accepts as
+  input and as output, falling back until a route streams.
 """
 
 from __future__ import annotations
@@ -32,6 +34,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
+from contextlib import AbstractContextManager, ExitStack
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
@@ -1054,3 +1057,219 @@ def run[T](
                 _abort(dst)
             if rundir is not None:
                 shutil.rmtree(rundir, ignore_errors=True)
+
+
+# --- encrypt, decrypt, probe ------------------------------------------------
+
+
+#: A seekable local view of a source, e.g. the DSPX-5543 NFS mount.
+Mount = Callable[[Source], AbstractContextManager[Path]]
+
+
+def encrypt(
+    command: Command,
+    plaintext: Source,
+    *,
+    route: Route,
+    scratch: Path,
+    budget: Budget | None = None,
+    downstream: Consumer[Any] | None = None,
+    tail_ceiling: int = DEFAULT_TAIL_CEILING,
+    mount: Mount | None = None,
+) -> Run[TdfEvidence]:
+    """Encrypt ``plaintext`` and check the TDF holds exactly its length.
+
+    A ``file`` input uses ``mount(plaintext)`` when given, else a materialised
+    copy in scratch. Pass ``downstream`` to keep the ciphertext -- a
+    :class:`FileSink`, or a :class:`rangeserve.SparseSink`.
+    """
+    sink = CountedSink(
+        tail_ceiling=tail_ceiling,
+        downstream=downstream,
+        plaintext_length=plaintext.length,
+    )
+    with ExitStack() as stack:
+        src: Source | Path = (
+            stack.enter_context(mount(plaintext))
+            if route.src == "file" and mount is not None
+            else plaintext
+        )
+        return run(
+            command,
+            src=src,
+            dst=sink,
+            route=route,
+            scratch=scratch,
+            budget=budget if budget is not None else Budget.for_size(plaintext.length),
+            src_name="plaintext",
+            dst_name="output.tdf",
+        )
+
+
+def decrypt(
+    command: Command,
+    ciphertext: Path,
+    expected: Callable[[int, int], bytes],
+    length: int,
+    *,
+    route: Route,
+    scratch: Path,
+    budget: Budget | None = None,
+) -> Run[int]:
+    """Decrypt ``ciphertext`` and validate the output against ``expected``."""
+    return run(
+        command,
+        src=ciphertext,
+        dst=Validator(expected, length),
+        route=route,
+        scratch=scratch,
+        budget=budget if budget is not None else Budget.for_size(length),
+        src_name="input.tdf",
+        dst_name="output.bin",
+    )
+
+
+#: Most streaming first. Each rung after the first keeps one end proven by an
+#: earlier rung, so the first that works also says which end failed.
+LADDER = (
+    Route("fifo", "fifo"),
+    Route("file", "fifo"),
+    Route("fifo", "file"),
+    Route("file", "file"),
+)
+
+#: Above tiny shim metadata (e.g. java/cli.sh's ~3 KiB help cache in TMPDIR)
+#: so small-payload probes do not misread fixed wrapper files as input spooling.
+_SPOOL_MIN_BYTES = 16 << 10
+
+
+@dataclass(frozen=True, slots=True)
+class Attempt:
+    """One rung of a probe: a route, and how the CLI got on with it."""
+
+    op: Literal["encrypt", "decrypt"]
+    route: Route
+    run: Run[Any] | None
+    #: Why the route is unsupported; None if the run succeeded.
+    error: str | None = None
+
+    @property
+    def spooled(self) -> bool:
+        """Succeeded, but only by copying at least half its input to TMPDIR."""
+        r = self.run
+        return (
+            r is not None
+            and r.bytes_in > 0
+            and r.peak_tmp_bytes >= _SPOOL_MIN_BYTES
+            and 2 * r.peak_tmp_bytes >= r.bytes_in
+        )
+
+    @property
+    def streams(self) -> bool:
+        return self.error is None and not self.spooled
+
+
+#: How a CLI refuses a route. Anything else -- a wrong length, corrupt output,
+#: a failing sink, a blown budget -- is a defect, and fails the probe rather
+#: than being reported as an unsupported route.
+REFUSALS: tuple[type[StreamError], ...] = (ChildFailed, EarlyEOF, StreamTimeout)
+
+
+@dataclass(frozen=True, slots=True)
+class Probe:
+    attempts: tuple[Attempt, ...]
+    #: The chosen routes: the first that streams, else the first that worked.
+    encrypt: Attempt
+    decrypt: Attempt
+
+
+def _climb(
+    op: str, attempt: Callable[[Route], Attempt]
+) -> tuple[list[Attempt], Attempt]:
+    """Try :data:`LADDER` until a route streams; return every rung and the choice."""
+    tried: list[Attempt] = []
+    for route in LADDER:
+        tried.append(attempt(route))
+        if tried[-1].streams:
+            return tried, tried[-1]
+    worked = [a for a in tried if a.error is None]
+    if not worked:
+        raise StreamError(
+            f"{op} failed on every route:\n"
+            + "\n".join(f"  {a.route}: {a.error}" for a in tried)
+        )
+    return tried, worked[0]
+
+
+def _brief(e: StreamError) -> str:
+    first = str(e).splitlines()[0] if str(e) else ""
+    return f"{type(e).__name__}: {first}"
+
+
+def probe(
+    encrypt_command: Command,
+    decrypt_command: Command,
+    plaintext: Plaintext,
+    *,
+    scratch: Path,
+    budget: Budget | None = None,
+) -> Probe:
+    """Find the most streaming route each of encrypt and decrypt accepts.
+
+    A route is recorded as unsupported only when the CLI refuses it (see
+    :data:`REFUSALS`) and a later one works: a CLI that cannot encrypt at all
+    or one that accepts a route and gets the output wrong raises
+    :class:`StreamError`. The chosen runs are full controls with exact byte
+    counts and position-validated output.
+    """
+    resolved_budget = (
+        budget if budget is not None else Budget.for_size(plaintext.length)
+    )
+    ciphertext = scratch / "probe.tdf"
+
+    def enc(route: Route, *, keep: bool = False) -> Attempt:
+        try:
+            r = encrypt(
+                encrypt_command,
+                plaintext,
+                route=route,
+                scratch=scratch,
+                budget=resolved_budget,
+                downstream=FileSink(ciphertext),
+            )
+        except REFUSALS as e:
+            return Attempt("encrypt", route, None, _brief(e))
+        a = Attempt("encrypt", route, r)
+        if not (a.streams or keep):
+            ciphertext.unlink()
+        return a
+
+    try:
+        encrypts, chosen_enc = _climb("encrypt", enc)
+        if not chosen_enc.streams:
+            chosen_enc = enc(chosen_enc.route, keep=True)
+            encrypts.append(chosen_enc)
+            if chosen_enc.error:
+                raise StreamError(
+                    f"encrypt {chosen_enc.route} failed on rerun: {chosen_enc.error}"
+                )
+
+        def dec(route: Route) -> Attempt:
+            try:
+                r = decrypt(
+                    decrypt_command,
+                    ciphertext,
+                    plaintext,
+                    plaintext.length,
+                    route=route,
+                    scratch=scratch,
+                    budget=resolved_budget,
+                )
+            except REFUSALS as e:
+                return Attempt("decrypt", route, None, _brief(e))
+            return Attempt("decrypt", route, r)
+
+        decrypts, chosen_dec = _climb("decrypt", dec)
+    finally:
+        ciphertext.unlink(missing_ok=True)
+    return Probe(tuple(encrypts + decrypts), chosen_enc, chosen_dec)

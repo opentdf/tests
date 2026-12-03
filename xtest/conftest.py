@@ -61,16 +61,17 @@ def pytest_report_header() -> list[str]:
 
 # Load all fixture modules
 pytest_plugins = [
-    "fixtures.kas",
-    "fixtures.attributes",
     "fixtures.assertions",
-    "fixtures.obligations",
-    "fixtures.keys",
+    "fixtures.attributes",
     "fixtures.audit",
-    "fixtures.encryption",
     "fixtures.bench",
-    "fixtures.range_server",
+    "fixtures.encryption",
+    "fixtures.kas",
+    "fixtures.keys",
     "fixtures.nfs_mount",
+    "fixtures.obligations",
+    "fixtures.range_server",
+    "fixtures.streaming",
 ]
 
 
