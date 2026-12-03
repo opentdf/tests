@@ -269,18 +269,18 @@ class SourceReader:
         return self._source.read(start, self._pos)
 
 
-class _TailView:
+class TailView:
     """The rolling tail buffer, addressed by offsets into the whole stream."""
 
-    def __init__(self, buf: bytearray, base: int):
-        self._buf, self._base, self._pos = buf, base, base
+    def __init__(self, buf: bytearray, total: int):
+        self._buf, self._base = buf, total - len(buf)
+        self._pos = self._base
 
     def seek(self, offset: int, /) -> int:
-        # The buffer covers the EOCD window, and a TDF's directory fits in it.
         if offset < self._base:
-            raise zipinspect.MalformedZipError(
-                f"the ZIP points back to {offset}, before the buffered tail "
-                f"at {self._base}"
+            raise ManifestTooLarge(
+                f"the TDF tail reaches back to {offset}, but only bytes from "
+                f"{self._base} were kept; raise tail_ceiling"
             )
         self._pos = offset
         return offset
@@ -288,11 +288,12 @@ class _TailView:
     def read(self, n: int, /) -> bytes:
         start = self._pos - self._base
         self._pos += n
-        return bytes(self._buf[start : start + n])
+        with memoryview(self._buf) as view:
+            return bytes(view[start : start + n])
 
 
 #: A local file header with the longest possible name.
-_HEAD_MAX = zipinspect.LOCAL_FILE_HEADER_FIXED_SIZE + 0xFFFF
+HEAD_MAX = zipinspect.LOCAL_FILE_HEADER_FIXED_SIZE + 0xFFFF
 
 
 class SparseSink:
@@ -347,8 +348,8 @@ class SparseSink:
         if self._done:
             raise ValueError("write to a closed SparseSink")
         if self._head is not None:
-            self._head += data[: _HEAD_MAX - len(self._head)]
-            if len(self._head) == _HEAD_MAX:
+            self._head += data[: HEAD_MAX - len(self._head)]
+            if len(self._head) == HEAD_MAX:
                 self._check_head()
         view = memoryview(data)
         start, end = self._pos, self._pos + len(data)
@@ -413,7 +414,7 @@ class SparseSink:
                 f"stream ended at {total}, before planned extent {self._plan[-1]}"
             )
         base = total - len(self._tail)
-        cd = zipinspect.read_central_directory(_TailView(self._tail, base), total)
+        cd = zipinspect.read_central_directory(TailView(self._tail, total), total)
         payload = next((e for e in cd.entries if e.name == "0.payload"), None)
         if payload is None:
             raise zipinspect.MalformedZipError("no 0.payload entry")
