@@ -257,16 +257,11 @@ def measure(
             raise MeasurementError(
                 f"{argv[0]!r} exceeded the {timeout_s:g}s measurement timeout"
             )
-        if reading.status < 0:
-            raise MeasurementError(
-                f"could not determine the exit status of {argv[0]!r} after a signal"
-            )
-
         sample = Sample(
             wall_ns=reading.wall_ns,
             cpu_s=reading.cpu_s,
             max_rss_bytes=reading.max_rss_bytes,
-            exit_code=os.waitstatus_to_exitcode(reading.status),
+            exit_code=reading.exit_code(argv),
             rss_floor_bytes=reading.floor_bytes,
         )
         if check and sample.exit_code != 0:
@@ -300,6 +295,19 @@ class Reading:
     @property
     def cpu_s(self) -> float:
         return (self.utime_us + self.stime_us) / 1e6
+
+    def exit_code(self, argv: Sequence[str]) -> int:
+        """Decode ``status`` into an exit code, rejecting unknown or stopped statuses."""
+        if self.status < 0:
+            raise MeasurementError(
+                f"could not determine the exit status of {argv[0]!r} after a signal"
+            )
+        try:
+            return os.waitstatus_to_exitcode(self.status)
+        except ValueError as e:
+            raise MeasurementError(
+                f"invalid wait status {self.status} for {argv[0]!r}: {e}"
+            ) from e
 
 
 #: Integers the launcher writes, one per :class:`Reading` field.
