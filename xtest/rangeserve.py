@@ -270,26 +270,47 @@ class SourceReader:
 
 
 class TailView:
-    """The rolling tail buffer, addressed by offsets into the whole stream."""
+    """A rolling tail, optionally in ring order, addressed by stream offsets."""
 
-    def __init__(self, buf: bytearray, total: int):
+    def __init__(
+        self,
+        buf: bytearray,
+        total: int,
+        *,
+        ring_start: int = 0,
+        head: bytearray | None = None,
+    ):
         self._buf, self._base = buf, total - len(buf)
+        self._ring_start = ring_start
+        self._head = head
         self._pos = self._base
 
     def seek(self, offset: int, /) -> int:
-        if offset < self._base:
+        if offset < 0 or (
+            offset < self._base and (self._head is None or offset >= len(self._head))
+        ):
             raise ManifestTooLarge(
-                f"the TDF tail reaches back to {offset}, but only bytes from "
-                f"{self._base} were kept; raise tail_ceiling"
+                f"the TDF reaches back to {offset}, but only the first "
+                f"{len(self._head) if self._head is not None else 0} bytes and "
+                f"bytes from {self._base} were kept; raise tail_ceiling"
             )
         self._pos = offset
         return offset
 
     def read(self, n: int, /) -> bytes:
-        start = self._pos - self._base
+        pos = self._pos
         self._pos += n
+        if pos < self._base:
+            assert self._head is not None
+            return bytes(self._head[pos : pos + n])
+        start = pos - self._base
         with memoryview(self._buf) as view:
-            return bytes(view[start : start + n])
+            if not self._ring_start or start >= len(view):
+                return bytes(view[start : start + n])
+            n = min(n, len(view) - start)
+            at = (self._ring_start + start) % len(view)
+            first = min(n, len(view) - at)
+            return bytes(view[at : at + first]) + bytes(view[: n - first])
 
 
 #: A local file header with the longest possible name.

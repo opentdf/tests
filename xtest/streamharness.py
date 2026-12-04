@@ -171,9 +171,17 @@ class ManifestSummary:
             reader(), "encryptionInformation.integrityInformation.segments.item"
         ):
             pt, ct = s.get("segmentSize"), s.get("encryptedSegmentSize")
+            pt_size = seg_default if pt is None else int(pt)
+            ct_size = enc_default if ct is None else int(ct)
+            if ct_size - pt_size != PAYLOAD_GCM_OVERHEAD:
+                raise StreamError(
+                    f"manifest segment {segment_count} has {pt_size} plaintext "
+                    f"bytes and {ct_size} ciphertext bytes; expected "
+                    f"{PAYLOAD_GCM_OVERHEAD} bytes of AES-GCM overhead"
+                )
             elided += pt is None or ct is None
-            plaintext += seg_default if pt is None else int(pt)
-            encrypted += enc_default if ct is None else int(ct)
+            plaintext += pt_size
+            encrypted += ct_size
             segment_count += 1
         return cls(
             size=entry.compressed_size,
@@ -269,8 +277,8 @@ def _evidence(
 class CountedSink:
     """Count a TDF as it streams past, and keep bounded evidence of it.
 
-    The last ``tail_ceiling`` bytes are held in memory: for any TDF whose
-    manifest fits, that is the manifest, central directory and end records.
+    The last ``tail_ceiling`` bytes are held in a ring buffer. If the manifest
+    is the first ZIP entry, an equally bounded prefix keeps it instead.
     :meth:`close` parses them into a :class:`TdfEvidence`, or raises
     :class:`ManifestTooLarge` rather than summarising part of a manifest. With
     ``plaintext_length`` it also checks the TDF holds exactly that many bytes.
@@ -291,6 +299,9 @@ class CountedSink:
         self._ceiling = max(tail_ceiling, zipinspect.MAX_EOCD_SEARCH)
         self._head = bytearray()
         self._tail = bytearray()
+        self._tail_pos = 0
+        self._leading_manifest: bytearray | None = None
+        self._first_entry_known = False
         self._downstream = downstream
         self._sparse = downstream if isinstance(downstream, SparseSink) else None
         self._plaintext_length = plaintext_length
@@ -300,13 +311,45 @@ class CountedSink:
 
     def write(self, data: bytes) -> None:
         self.count += len(data)
+        old_head_len = len(self._head)
         if len(self._head) < HEAD_MAX:
             self._head += data[: HEAD_MAX - len(self._head)]
         if self._sparse is None:
-            self._tail += data
-            del self._tail[: -self._ceiling]
+            self._capture_leading_manifest(data, len(self._head) - old_head_len)
+            self._append_tail(data)
         if self._downstream is not None:
             self._downstream.write(data)
+
+    def _capture_leading_manifest(self, data: bytes, added_to_head: int) -> None:
+        activated = False
+        if not self._first_entry_known and len(self._head) >= 30:
+            name_len = int.from_bytes(self._head[26:28], "little")
+            if len(self._head) >= 30 + name_len:
+                self._first_entry_known = True
+                if self._head[:4] == zipinspect.LOCAL_FILE_HEADER_SIG and (
+                    self._head[30 : 30 + name_len] == b"0.manifest.json"
+                ):
+                    self._leading_manifest = bytearray(self._head)
+                    activated = True
+        if self._leading_manifest is not None:
+            more = data[added_to_head:] if activated else data
+            remaining = self._ceiling + HEAD_MAX - len(self._leading_manifest)
+            self._leading_manifest += more[:remaining]
+
+    def _append_tail(self, data: bytes) -> None:
+        if len(data) >= self._ceiling:
+            self._tail[:] = data[-self._ceiling :]
+            self._tail_pos = 0
+            return
+        if len(self._tail) < self._ceiling:
+            n = min(len(data), self._ceiling - len(self._tail))
+            self._tail.extend(data[:n])
+            data = data[n:]
+        if data:
+            first = min(len(data), self._ceiling - self._tail_pos)
+            self._tail[self._tail_pos : self._tail_pos + first] = data[:first]
+            self._tail[: len(data) - first] = data[first:]
+            self._tail_pos = (self._tail_pos + len(data)) % self._ceiling
 
     def close(self) -> TdfEvidence:
         store: ExtentStore | None = None
@@ -315,7 +358,12 @@ class CountedSink:
                 store = self._sparse.close()
                 f: zipinspect.Seekable = SourceReader(store)
             else:
-                f = TailView(self._tail, self.count)
+                f = TailView(
+                    self._tail,
+                    self.count,
+                    ring_start=self._tail_pos,
+                    head=self._leading_manifest,
+                )
             evidence = _evidence(f, self.count, self._head)
             if self._plaintext_length is not None:
                 evidence.check(self._plaintext_length)

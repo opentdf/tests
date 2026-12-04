@@ -125,6 +125,31 @@ def test_counted_sink_checks_manifest_and_forwards_to_file_sink(tmp_path: Path):
     assert not rejected.exists()
 
 
+@pytest.mark.parametrize("manifest_first", [False, True])
+def test_counted_sink_reads_wrapped_tail_and_leading_manifest(manifest_first: bool):
+    plaintext = Plaintext(2_000_000)(0, 2_000_000)
+    tdf = _make_tdf(plaintext, seg_size=1000)
+    if manifest_first:
+        with zipfile.ZipFile(io.BytesIO(tdf)) as source:
+            payload = source.read("0.payload")
+            manifest = source.read("0.manifest.json")
+        assert len(manifest) > 70_000  # Beyond the head kept for payload offsets.
+        out = io.BytesIO()
+        with zipfile.ZipFile(out, "w") as target:
+            target.writestr("0.manifest.json", manifest)
+            target.writestr("0.payload", payload)
+        tdf = out.getvalue()
+
+    sink = CountedSink(tail_ceiling=1 << 20, plaintext_length=len(plaintext))
+    for pos in range(0, len(tdf), 4093):
+        sink.write(tdf[pos : pos + 4093])
+    assert sink._tail_pos > 0
+    evidence = sink.close()
+    assert evidence.manifest.plaintext_length == len(plaintext)
+    assert evidence.manifest.segment_count == 2000
+    assert evidence.payload_length == len(plaintext) + 2000 * 28
+
+
 def test_counted_sink_ceiling_and_sparse_sink_chaining(tmp_path: Path):
     big = Plaintext(2_000_000)(0, 2_000_000)  # 2000 segments: manifest > 64 KiB
     big_tdf = _make_tdf(big, seg_size=1000)
@@ -195,3 +220,22 @@ def test_manifest_summary_streams_and_resolves_late_defaults(
     sink.write(out.getvalue())
     assert sink.close().manifest.elided_sizes == 2000
     assert largest_read <= zipinspect.MAX_EOCD_SEARCH
+
+
+def test_counted_sink_rejects_compensating_segment_size_errors():
+    tdf = _make_tdf(bytes(2000), seg_size=1000)
+    with zipfile.ZipFile(io.BytesIO(tdf)) as z:
+        payload = z.read("0.payload")
+        manifest = json.loads(z.read("0.manifest.json"))
+    segments = manifest["encryptionInformation"]["integrityInformation"]["segments"]
+    segments[0]["encryptedSegmentSize"] += 1
+    segments[1]["encryptedSegmentSize"] -= 1
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as z:
+        z.writestr("0.payload", payload)
+        z.writestr("0.manifest.json", json.dumps(manifest))
+
+    sink = CountedSink(plaintext_length=2000)
+    sink.write(out.getvalue())
+    with pytest.raises(StreamError, match="manifest segment 0.*expected 28 bytes"):
+        sink.close()
