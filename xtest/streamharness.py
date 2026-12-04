@@ -18,12 +18,12 @@ from __future__ import annotations
 
 import hashlib
 import io
-import json
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
+import ijson
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 import zipinspect
@@ -139,22 +139,45 @@ class ManifestSummary:
     encrypted_length: int
 
     @classmethod
-    def parse(cls, raw: bytes) -> ManifestSummary:
-        m = json.loads(raw)
-        ei = m.get("encryptionInformation") or {}
-        ii = ei.get("integrityInformation") or {}
-        seg_default = int(ii.get("segmentSizeDefault") or 0)
-        enc_default = int(ii.get("encryptedSegmentSizeDefault") or 0)
-        elided = plaintext = encrypted = 0
-        segments = ii.get("segments") or []
-        for s in segments:
+    def parse(
+        cls, f: zipinspect.Seekable, entry: zipinspect.CentralDirectoryEntry
+    ) -> ManifestSummary:
+        """Reduce the manifest from bounded reads without retaining its segments."""
+
+        def reader() -> _EntryReader:
+            _, start = zipinspect.read_local_file_header(f, entry.local_header_offset)
+            return _EntryReader(f, start, entry.compressed_size)
+
+        # Defaults may follow the segments in JSON. Find them first so the
+        # segment pass never needs to retain unresolved entries.
+        seg_default = enc_default = 0
+        found: set[str] = set()
+        prefix = "encryptionInformation.integrityInformation."
+        for path, event, value in ijson.parse(reader()):
+            if path == prefix + "segmentSizeDefault" and event in ("number", "null"):
+                seg_default = int(value or 0)
+                found.add("segmentSizeDefault")
+            elif path == prefix + "encryptedSegmentSizeDefault" and event in (
+                "number",
+                "null",
+            ):
+                enc_default = int(value or 0)
+                found.add("encryptedSegmentSizeDefault")
+            if len(found) == 2:
+                break
+
+        elided = plaintext = encrypted = segment_count = 0
+        for s in ijson.items(
+            reader(), "encryptionInformation.integrityInformation.segments.item"
+        ):
             pt, ct = s.get("segmentSize"), s.get("encryptedSegmentSize")
             elided += pt is None or ct is None
             plaintext += seg_default if pt is None else int(pt)
             encrypted += enc_default if ct is None else int(ct)
+            segment_count += 1
         return cls(
-            size=len(raw),
-            segment_count=len(segments),
+            size=entry.compressed_size,
+            segment_count=segment_count,
             segment_size_default=seg_default,
             elided_sizes=elided,
             plaintext_length=plaintext,
@@ -201,18 +224,22 @@ class TdfEvidence:
             raise StreamError(str(e)) from e
 
 
-def _entry_data(
-    f: zipinspect.Seekable, entry: zipinspect.CentralDirectoryEntry
-) -> bytes:
-    _, start = zipinspect.read_local_file_header(f, entry.local_header_offset)
-    f.seek(start)
-    data = f.read(entry.compressed_size)
-    if len(data) != entry.compressed_size:
-        raise zipinspect.MalformedZipError(
-            f"{entry.name!r} is {entry.compressed_size} bytes, but only "
-            f"{len(data)} follow its local header"
-        )
-    return data
+class _EntryReader:
+    """A bounded file-like view of one ZIP entry for ijson."""
+
+    def __init__(self, f: zipinspect.Seekable, start: int, length: int):
+        self._f, self._remaining = f, length
+        f.seek(start)
+
+    def read(self, n: int = -1) -> bytes:
+        size = min(self._remaining, 64 << 10, n if n >= 0 else 64 << 10)
+        data = self._f.read(size)
+        if len(data) != size:
+            raise zipinspect.MalformedZipError(
+                f"manifest entry ends {size - len(data)} bytes early"
+            )
+        self._remaining -= size
+        return data
 
 
 def _evidence(
@@ -235,7 +262,7 @@ def _evidence(
         central_directory=cd,
         payload_length=payload.compressed_size,
         payload_start=start,
-        manifest=ManifestSummary.parse(_entry_data(f, manifest)),
+        manifest=ManifestSummary.parse(f, manifest),
     )
 
 

@@ -7,7 +7,14 @@ from pathlib import Path
 
 import pytest
 
-from rangeserve import ExtentStore, ManifestTooLarge, SparseSink, payload_start
+import zipinspect
+from rangeserve import (
+    ExtentStore,
+    ManifestTooLarge,
+    SparseSink,
+    TailView,
+    payload_start,
+)
 from streamharness import (
     CountedSink,
     FileSink,
@@ -151,3 +158,40 @@ def test_counted_sink_ceiling_and_sparse_sink_chaining(tmp_path: Path):
     assert isinstance(sink.downstream_result, ExtentStore)
     assert sink.downstream_result.length == sink.count
     sink.downstream_result.close()
+
+
+def test_manifest_summary_streams_and_resolves_late_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    tdf = _make_tdf(bytes(2_000_000), seg_size=1000, elide_default_sizes=True)
+    with zipfile.ZipFile(io.BytesIO(tdf)) as z:
+        payload = z.read("0.payload")
+        manifest = json.loads(z.read("0.manifest.json"))
+    integrity = manifest["encryptionInformation"]["integrityInformation"]
+    segments = integrity.pop("segments")
+    for segment in segments:
+        segment["hash"] = "x" * 44
+    integrity.clear()
+    integrity.update(
+        segments=segments,
+        segmentSizeDefault=1000,
+        encryptedSegmentSizeDefault=1028,
+    )
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as z:
+        z.writestr("0.payload", payload)
+        z.writestr("0.manifest.json", json.dumps(manifest))
+
+    largest_read = 0
+    original_read = TailView.read
+
+    def tracked_read(view: TailView, n: int) -> bytes:
+        nonlocal largest_read
+        largest_read = max(largest_read, n)
+        return original_read(view, n)
+
+    monkeypatch.setattr(TailView, "read", tracked_read)
+    sink = CountedSink(plaintext_length=2_000_000)
+    sink.write(out.getvalue())
+    assert sink.close().manifest.elided_sizes == 2000
+    assert largest_read <= zipinspect.MAX_EOCD_SEARCH
