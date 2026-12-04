@@ -1,8 +1,9 @@
-"""Bounded plaintext generation and TDF stream consumers (DSPX-5108).
+"""Stream an SDK CLI's input and output instead of storing them (DSPX-5108).
 
 A 100 GiB-50 TiB test cannot keep a plaintext, a ciphertext and a decrypted
-copy on the runner. These primitives generate plaintext by offset and validate
-streamed TDF ciphertext or decrypted output in bounded memory:
+copy on the runner. Here the plaintext is generated on demand and fed to the
+CLI through a FIFO, and the CLI's output is drained from another FIFO into a
+consumer that counts it and keeps only bounded evidence:
 
 - :class:`Plaintext` is an AES-128-CTR keystream: any ``(offset, length)`` is
   computable directly at GB/s, and it is a :class:`rangeserve.Source` so it can
@@ -12,29 +13,66 @@ streamed TDF ciphertext or decrypted output in bounded memory:
   manifest out of them, optionally forwarding chunks to a downstream consumer
   such as :class:`rangeserve.SparseSink`.
 - :class:`Validator` checks decrypted output against the generator by position.
+- :func:`run` runs one CLI invocation under a :class:`Budget`, recording wall
+  time, CPU time, peak RSS and peak scratch use.
 """
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import io
-from collections.abc import Callable
+import os
+import re
+import shlex
+import shutil
+import stat
+import subprocess
+import tempfile
+import threading
+import time
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
-from typing import Any, Protocol
+from typing import IO, Any, Literal, Protocol
 
 import ijson
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 import zipinspect
+from perf.measure import (
+    DEFAULT_TIMEOUT_S,
+    LAUNCHER_GRACE_S,
+    STARTUP_TIMEOUT_S,
+    TERM_GRACE_S,
+    MeasurementError,
+    launcher_command,
+    read_reading,
+    stop_launcher,
+    timeout_for_size,
+    validate_timeout,
+)
 from rangeserve import (
     HEAD_MAX,
     PAYLOAD_GCM_OVERHEAD,
     ExtentStore,
+    FullFile,
+    ManifestTooLarge,
+    Source,
     SourceReader,
     SparseSink,
     TailView,
 )
+
+_CHUNK = 1 << 20
+_POLL_S = 0.01
+_SCRATCH_SAMPLE_S = 0.05
+#: Head and tail bytes kept when quoting a failing CLI's stderr.
+_CAPTURE_BYTES = 16 << 10
+#: How long an I/O thread may outlive the CLI. Only a descendant still holding
+#: a FIFO open after the CLI exits can use it up.
+_JOIN_S = 30.0
 
 #: Holds the manifest of a 100 GiB TDF with 2 MiB segments (~5 MB) many times
 #: over. At 50 TiB the manifest is ~2.6 GB; size the ceiling to the run.
@@ -43,6 +81,18 @@ DEFAULT_TAIL_CEILING = 64 << 20
 
 class StreamError(Exception):
     """A streamed run or consumer did not do what was asked."""
+
+
+class EarlyEOF(StreamError):
+    """The CLI stopped reading its input before the end."""
+
+
+class ChildFailed(StreamError):
+    """The CLI could not start, exited non-zero, or wrote no output."""
+
+
+class StreamTimeout(StreamError):
+    """The CLI stalled or ran past the budget's timeout and was killed."""
 
 
 # --- input ------------------------------------------------------------------
@@ -418,3 +468,589 @@ class Validator:
         if self.count != self.length:
             raise StreamError(f"output ended at {self.count} of {self.length} bytes")
         return self.count
+
+
+# --- running a CLI ----------------------------------------------------------
+
+
+#: ``(src, dst) -> (argv, env overrides)``, e.g. ``tdfs.SDK.encrypt_command``.
+Command = Callable[[Path, Path], tuple[list[str], dict[str, str]]]
+
+type Adapter = Literal["fifo", "file"]
+
+
+@dataclass(frozen=True, slots=True)
+class Route:
+    """How the CLI's ``src`` and ``dst`` paths are provided."""
+
+    src: Adapter
+    dst: Adapter
+
+    def __str__(self) -> str:
+        return f"{self.src}->{self.dst}"
+
+
+DEFAULT_ROUTE = Route("fifo", "fifo")
+
+_BYTE_UNITS = {
+    "tib": 1 << 40,
+    "gib": 1 << 30,
+    "mib": 1 << 20,
+    "kib": 1 << 10,
+    "b": 1,
+}
+_BYTE_RE = re.compile(r"^\s*([+-]?\d+(?:\.\d+)?)\s*([a-zA-Z]*)\s*$")
+
+
+def parse_bytes(text: str) -> int:
+    """``"2GiB"`` -> 2147483648. Binary units only, so there is no ambiguity."""
+    m = _BYTE_RE.match(text)
+    if m is None:
+        raise ValueError(
+            f"invalid byte count {text!r}; expected a non-negative number with "
+            "an optional binary unit (B, KiB, MiB, GiB, TiB)"
+        )
+    num_s, unit = m.group(1), m.group(2)
+    scale = _BYTE_UNITS.get(unit.lower(), 0) if unit else 1
+    if scale == 0:
+        raise ValueError(
+            f"unsupported unit {unit!r} in {text!r}; use binary units "
+            "(B, KiB, MiB, GiB, TiB)"
+        )
+    value = Decimal(num_s) * scale
+    if value < 0 or (not unit and "." in num_s):
+        raise ValueError(f"byte count must be a non-negative size, got {text!r}")
+    return int(value)
+
+
+#: How long a streamed CLI may go without observable FIFO or rundir byte
+#: progress before being killed as wedged. Covers cold JVM/npx startup, OIDC +
+#: KAS key round trips, and reading a multi-GiB central directory before byte 1.
+DEFAULT_STALL_S = STARTUP_TIMEOUT_S
+
+
+@dataclass(frozen=True, slots=True)
+class Budget:
+    """Resource and liveness limits for one CLI invocation.
+
+    ``None`` disables an optional limit (recording RSS and scratch without
+    failing on them, or turning off the stall watchdog). Scratch and stall
+    limits are enforced while the CLI runs, before a full disk or a job
+    timeout does.
+    """
+
+    timeout_s: float = DEFAULT_TIMEOUT_S
+    stall_s: float | None = DEFAULT_STALL_S
+    max_rss_bytes: int | None = None
+    max_scratch_bytes: int | None = None
+
+    def __post_init__(self) -> None:
+        validate_timeout(self.timeout_s, "timeout_s")
+        if self.stall_s is not None:
+            validate_timeout(self.stall_s, "stall_s")
+        if self.max_rss_bytes is not None and self.max_rss_bytes < 0:
+            raise ValueError(
+                f"max_rss_bytes must be non-negative, got {self.max_rss_bytes}"
+            )
+        if self.max_scratch_bytes is not None and self.max_scratch_bytes < 0:
+            raise ValueError(
+                f"max_scratch_bytes must be non-negative, got {self.max_scratch_bytes}"
+            )
+
+    @classmethod
+    def for_size(
+        cls,
+        n_bytes: int,
+        *,
+        stall_s: float | None = DEFAULT_STALL_S,
+        max_rss_bytes: int | None = None,
+        max_scratch_bytes: int | None = None,
+    ) -> Budget:
+        """A budget whose wall-clock backstop scales with ``n_bytes``."""
+        return cls(
+            timeout_s=timeout_for_size(n_bytes),
+            stall_s=stall_s,
+            max_rss_bytes=max_rss_bytes,
+            max_scratch_bytes=max_scratch_bytes,
+        )
+
+    @classmethod
+    def from_env(
+        cls,
+        n_bytes: int | None = None,
+        *,
+        timeout_s: float | None = None,
+        stall_s: float | None = DEFAULT_STALL_S,
+    ) -> Budget:
+        """Read ``XT_STREAM_MAX_RSS`` and ``XT_STREAM_MAX_SCRATCH``.
+
+        When ``n_bytes`` is given (and ``timeout_s`` is not), ``timeout_s``
+        scales with the payload via :func:`perf.measure.timeout_for_size`.
+        """
+        rss = os.environ.get("XT_STREAM_MAX_RSS")
+        scratch = os.environ.get("XT_STREAM_MAX_SCRATCH")
+        resolved_timeout = (
+            timeout_s
+            if timeout_s is not None
+            else timeout_for_size(n_bytes)
+            if n_bytes is not None
+            else DEFAULT_TIMEOUT_S
+        )
+        return cls(
+            timeout_s=resolved_timeout,
+            stall_s=stall_s,
+            max_rss_bytes=parse_bytes(rss) if rss else None,
+            max_scratch_bytes=parse_bytes(scratch) if scratch else None,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class Run[T]:
+    """One CLI invocation and what it cost."""
+
+    argv: tuple[str, ...]
+    #: What the output consumer's ``close()`` returned.
+    result: T
+    bytes_in: int
+    bytes_out: int
+    wall_s: float
+    cpu_s: float
+    #: Largest single process in the CLI's tree, as :mod:`perf.measure` reports.
+    peak_rss_bytes: int
+    #: The launcher's own RSS; a reading at or below it is censored.
+    rss_floor_bytes: int
+    #: The whole scratch root, including files kept from earlier runs.
+    peak_scratch_bytes: int
+    #: The CLI's ``TMPDIR``. Near ``bytes_in`` means it spooled its input.
+    peak_tmp_bytes: int
+    stderr: str
+
+
+class _Pump:
+    """State shared between the run loop and its I/O threads."""
+
+    def __init__(self) -> None:
+        self.child_done = threading.Event()
+        self.abort = threading.Event()
+        self._lock = threading.Lock()
+        self.cause: BaseException | None = None
+        self.bytes_in = 0
+        self.bytes_out = 0
+        self.input_opened = False
+        self.input_closed_early = False
+
+    def fail(self, e: BaseException) -> None:
+        with self._lock:
+            if self.cause is None:
+                self.cause = e
+        self.abort.set()
+
+    def thread(self, target: Callable[[], None]) -> threading.Thread:
+        def body() -> None:
+            try:
+                target()
+            except Exception as e:
+                self.fail(e)
+
+        t = threading.Thread(target=body, daemon=True)
+        t.start()
+        return t
+
+
+def _chunks(source: Source) -> Iterator[bytes]:
+    for pos in range(0, source.length, _CHUNK):
+        n = min(_CHUNK, source.length - pos)
+        data = source.read(pos, pos + n)
+        if len(data) != n:
+            raise StreamError(
+                f"source gave {len(data)} of {n} bytes at {pos}, "
+                f"short of its declared {source.length}"
+            )
+        yield data
+
+
+def _feed(path: Path, source: Source, pump: _Pump) -> None:
+    """Write ``source`` into the FIFO once the CLI opens it."""
+    fd = None
+    while fd is None:
+        try:
+            # Non-blocking so a CLI that never opens its input cannot hang us:
+            # ENXIO until a reader exists.
+            fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+        except OSError as e:
+            if e.errno != errno.ENXIO:
+                raise
+            if pump.child_done.wait(_POLL_S) or pump.abort.is_set():
+                return
+    os.set_blocking(fd, True)
+    pump.input_opened = True
+    try:
+        for data in _chunks(source):
+            if pump.abort.is_set():
+                return
+            view = memoryview(data)
+            while view:
+                try:
+                    written = os.write(fd, view)
+                except BrokenPipeError:
+                    pump.input_closed_early = True
+                    return
+                pump.bytes_in += written
+                view = view[written:]
+    finally:
+        os.close(fd)
+
+
+def _deliver(data: bytes, consumer: Consumer[object], pump: _Pump) -> None:
+    pump.bytes_out += len(data)
+    try:
+        consumer.write(data)
+    except StreamError:
+        raise
+    except Exception as e:
+        raise StreamError(
+            f"output consumer failed at byte {pump.bytes_out}: {e!r}"
+        ) from e
+
+
+def _drain(path: Path, consumer: Consumer[object], pump: _Pump) -> None:
+    """Read the FIFO into ``consumer`` until the CLI closes it."""
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        # Until a writer appears, read() returns b"" -- the same as EOF after
+        # the writer leaves. EAGAIN or non-empty data marks the writer's arrival.
+        while True:
+            done = pump.child_done.is_set()
+            try:
+                data = os.read(fd, _CHUNK)
+            except BlockingIOError:
+                break
+            if data:
+                _deliver(data, consumer, pump)
+                break
+            if done or pump.abort.is_set():
+                return
+            time.sleep(_POLL_S)
+        os.set_blocking(fd, True)
+        while not pump.abort.is_set() and (data := os.read(fd, _CHUNK)):
+            _deliver(data, consumer, pump)
+    finally:
+        os.close(fd)
+
+
+def _read_stderr(fh: IO[bytes]) -> str:
+    """Read up to ``_CAPTURE_BYTES`` from each end of ``fh``."""
+    size = fh.seek(0, os.SEEK_END)
+    fh.seek(0)
+    if size <= 2 * _CAPTURE_BYTES:
+        return fh.read().decode(errors="replace")
+    head = fh.read(_CAPTURE_BYTES)
+    fh.seek(size - _CAPTURE_BYTES)
+    tail = fh.read(_CAPTURE_BYTES)
+    gap = f"\n[... {size - 2 * _CAPTURE_BYTES} bytes elided ...]\n".encode()
+    return (head + gap + tail).decode(errors="replace")
+
+
+def _du(root: Path, *, ignore_prefix: str | None = None) -> int:
+    """Apparent size of the regular files under ``root``; nothing here is sparse."""
+    total = 0
+    for dirpath, dirnames, files in os.walk(root):
+        if ignore_prefix is not None:
+            dirnames[:] = [d for d in dirnames if not d.startswith(ignore_prefix)]
+        for name in files:
+            try:
+                st = os.lstat(os.path.join(dirpath, name))
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode):
+                total += st.st_size
+    return total
+
+
+class _ScratchMeter:
+    def __init__(
+        self, root: Path, rundir: Path, tmp: Path, budget: Budget, pump: _Pump
+    ):
+        self._root, self._rundir, self._tmp = root, rundir, tmp
+        self._limit, self._stall_s, self._pump = (
+            budget.max_scratch_bytes,
+            budget.stall_s,
+            pump,
+        )
+        self.peak = self.peak_tmp = 0
+        self._last_progress: tuple[int, int, int] | None = None
+        self._last_progress_at = time.monotonic()
+
+    def _progress(self) -> tuple[int, int, int]:
+        # Exclude hsperfdata_* perf-counter mmaps under java.io.tmpdir so
+        # background JVM telemetry does not look like payload I/O.
+        return (
+            self._pump.bytes_in,
+            self._pump.bytes_out,
+            _du(self._rundir, ignore_prefix="hsperfdata_"),
+        )
+
+    def sample(self, *, check_stall: bool = False) -> None:
+        total = _du(self._root)
+        self.peak = max(self.peak, total)
+        self.peak_tmp = max(self.peak_tmp, _du(self._tmp))
+        if self._limit is not None and total > self._limit:
+            raise StreamError(
+                f"scratch reached {total} bytes, over the budget's {self._limit}"
+            )
+        if not check_stall or self._stall_s is None:
+            return
+        progress = self._progress()
+        now = time.monotonic()
+        if progress != self._last_progress:
+            self._last_progress = progress
+            self._last_progress_at = now
+        elif now - self._last_progress_at >= self._stall_s:
+            raise StreamTimeout(
+                f"stalled for {self._stall_s:g}s without I/O progress "
+                f"(in={progress[0]}, out={progress[1]} bytes)"
+            )
+
+    def start(self) -> threading.Thread:
+        self._last_progress = self._progress()
+        self._last_progress_at = time.monotonic()
+        interval = (
+            min(_SCRATCH_SAMPLE_S, self._stall_s / 4)
+            if self._stall_s is not None
+            else _SCRATCH_SAMPLE_S
+        )
+
+        def loop() -> None:
+            while not self._pump.child_done.wait(interval):
+                self.sample(check_stall=True)
+
+        return self._pump.thread(loop)
+
+
+def _child_env(overrides: Mapping[str, str], tmp: Path) -> dict[str, str]:
+    """The CLI's environment, with every temp-file default pointed at ``tmp``."""
+    env = dict(os.environ) | dict(overrides)
+    env.setdefault("GOTMPDIR", tempfile.gettempdir())
+    env["TMPDIR"] = str(tmp)
+    java = env.get("JAVA_TOOL_OPTIONS", "")
+    tmpdir_opt = shlex.quote(f"-Djava.io.tmpdir={tmp}")
+    env["JAVA_TOOL_OPTIONS"] = f"{java} {tmpdir_opt}".strip()
+    return env
+
+
+def _last_line(text: str) -> str:
+    """The last stderr line worth quoting: not a Java or Node stack frame."""
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    said = [ln for ln in lines if not ln.startswith(("at ", "..."))] or lines
+    return said[-1][:300] if said else "(no stderr)"
+
+
+def _wait(proc: subprocess.Popen[bytes], pump: _Pump, timeout_s: float) -> bool:
+    """Wait for the launcher; True if an abort made us stop it."""
+    backstop = time.monotonic() + timeout_s + LAUNCHER_GRACE_S
+    terminated = False
+    while True:
+        try:
+            proc.wait(timeout=0.05)
+            return terminated
+        except subprocess.TimeoutExpired:
+            pass
+        if pump.abort.is_set() and not terminated:
+            proc.terminate()
+            terminated = True
+            backstop = min(backstop, time.monotonic() + TERM_GRACE_S)
+        if time.monotonic() > backstop:
+            if terminated:
+                proc.kill()
+                proc.wait()
+            else:
+                stop_launcher(proc)
+
+
+def run[T](
+    command: Command,
+    *,
+    src: Source | Path,
+    dst: Consumer[T],
+    route: Route = DEFAULT_ROUTE,
+    scratch: Path,
+    budget: Budget = Budget(),
+    src_name: str = "input",
+    dst_name: str = "output",
+) -> Run[T]:
+    """Run ``command(src_path, dst_path)`` once along ``route``.
+
+    FIFOs, materialised inputs, file outputs and the CLI's ``TMPDIR`` live in
+    a fresh directory under ``scratch``, removed on every path. ``dst`` is
+    closed only on success, and aborted otherwise.
+
+    Raises:
+        StreamError: naming the first thing that went wrong.
+    """
+    pump = _Pump()
+    rundir: Path | None = None
+    proc: subprocess.Popen[bytes] | None = None
+    stored: FullFile | None = None
+    threads: list[threading.Thread] = []
+    succeeded = False
+    with tempfile.TemporaryFile() as err_file:
+        try:
+            scratch.mkdir(parents=True, exist_ok=True)
+            rundir = Path(tempfile.mkdtemp(prefix="run-", dir=scratch))
+            tmp = rundir / "tmp"
+            tmp.mkdir()
+            source: Source | None = None
+            if route.src == "fifo":
+                if isinstance(src, Path):
+                    stored = FullFile(src)
+                    source = stored
+                else:
+                    source = src
+                src_path = rundir / src_name
+                os.mkfifo(src_path)
+            elif isinstance(src, Path):
+                src_path = src.absolute()
+            else:
+                src_path = rundir / src_name
+                with src_path.open("wb") as f:
+                    for chunk in _chunks(src):
+                        f.write(chunk)
+            dst_path = rundir / dst_name
+            if route.dst == "fifo":
+                os.mkfifo(dst_path)
+
+            argv, overrides = command(src_path, dst_path)
+            meter = _ScratchMeter(scratch, rundir, tmp, budget, pump)
+            meter.sample()
+
+            result_path = rundir / "rusage"
+            proc = subprocess.Popen(
+                launcher_command(result_path, budget.timeout_s, argv),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=err_file,
+                env=_child_env(overrides, tmp),
+            )
+            threads = [meter.start()]
+            if source is not None:
+                fed = source
+                threads.append(pump.thread(lambda: _feed(src_path, fed, pump)))
+            if route.dst == "fifo":
+                threads.append(pump.thread(lambda: _drain(dst_path, dst, pump)))
+
+            terminated = _wait(proc, pump, budget.timeout_s)
+            pump.child_done.set()
+            deadline = time.monotonic() + _JOIN_S
+            for t in threads:
+                t.join(max(0.0, deadline - time.monotonic()))
+            stuck = sum(t.is_alive() for t in threads)
+            stderr = _read_stderr(err_file)
+
+            if pump.cause is not None:
+                if isinstance(pump.cause, StreamTimeout):
+                    raise StreamTimeout(
+                        f"{pump.cause}; stderr ends: {_last_line(stderr)}"
+                    ) from None
+                pump.cause.add_note(f"CLI stderr ends: {_last_line(stderr)}")
+                raise pump.cause
+            if terminated:
+                raise StreamError("run aborted without a recorded cause")
+            meter.sample()
+            try:
+                reading = read_reading(result_path, argv)
+                if reading.exec_errno:
+                    raise ChildFailed(
+                        f"could not start {argv[0]!r}: {os.strerror(reading.exec_errno)}"
+                    )
+                if reading.timed_out:
+                    raise StreamTimeout(
+                        f"killed after {budget.timeout_s:g}s; "
+                        f"stderr ends: {_last_line(stderr)}"
+                    )
+                exit_code = reading.exit_code(argv)
+            except MeasurementError as e:
+                raise StreamError(str(e)) from e
+            if exit_code != 0:
+                raise ChildFailed(
+                    f"exited {exit_code}: {_last_line(stderr)}\n--- stderr ---\n{stderr}"
+                )
+            if stuck:
+                raise StreamError(
+                    f"{stuck} I/O thread(s) still blocked {_JOIN_S:g}s after the CLI "
+                    "exited; a descendant is holding a FIFO open"
+                )
+
+            if source is not None:
+                if not pump.input_opened:
+                    raise EarlyEOF("the CLI exited 0 without opening its input")
+                if pump.input_closed_early or pump.bytes_in != source.length:
+                    raise EarlyEOF(
+                        f"the CLI stopped reading after {pump.bytes_in} of "
+                        f"{source.length} bytes"
+                    )
+                bytes_in = pump.bytes_in
+            else:
+                bytes_in = src_path.stat().st_size
+
+            if route.dst == "fifo":
+                try:
+                    still_fifo = stat.S_ISFIFO(os.lstat(dst_path).st_mode)
+                except FileNotFoundError:
+                    still_fifo = False
+                if not still_fifo:
+                    raise ChildFailed(
+                        "the CLI replaced or removed its output FIFO, so its "
+                        "output cannot be streamed"
+                    )
+            else:
+                if not dst_path.is_file():
+                    raise ChildFailed("the CLI exited 0 but wrote no output file")
+                next_sample = 0.0
+                with dst_path.open("rb") as f:
+                    while data := f.read(_CHUNK):
+                        _deliver(data, dst, pump)
+                        if time.monotonic() >= next_sample:
+                            meter.sample()
+                            next_sample = time.monotonic() + _SCRATCH_SAMPLE_S
+                meter.sample()
+                dst_path.unlink()
+            try:
+                result = dst.close()
+            except StreamError, ManifestTooLarge:
+                raise
+            except Exception as e:
+                raise StreamError(f"output rejected at close: {e!r}") from e
+            succeeded = True
+
+            peak_rss = reading.max_rss_bytes
+            if budget.max_rss_bytes is not None and peak_rss > budget.max_rss_bytes:
+                raise StreamError(
+                    f"peak RSS {peak_rss} bytes, over the budget's "
+                    f"{budget.max_rss_bytes}"
+                )
+            return Run(
+                argv=tuple(argv),
+                result=result,
+                bytes_in=bytes_in,
+                bytes_out=pump.bytes_out,
+                wall_s=reading.wall_ns / 1e9,
+                cpu_s=reading.cpu_s,
+                peak_rss_bytes=peak_rss,
+                rss_floor_bytes=reading.floor_bytes,
+                peak_scratch_bytes=meter.peak,
+                peak_tmp_bytes=meter.peak_tmp,
+                stderr=stderr,
+            )
+        finally:
+            pump.abort.set()
+            pump.child_done.set()
+            if proc is not None and proc.poll() is None:
+                stop_launcher(proc)
+            for t in threads:
+                t.join(timeout=1.0)
+            if stored is not None and not any(t.is_alive() for t in threads):
+                stored.close()
+            if not succeeded:
+                _abort(dst)
+            if rundir is not None:
+                shutil.rmtree(rundir, ignore_errors=True)
