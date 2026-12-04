@@ -166,7 +166,15 @@ if [ "$1" == "supports" ]; then
       "${cmd[@]}" help decrypt | grep -iE 'mlkem:768|mlkem:1024'
       exit $?
       ;;
-    dpop | dpop_nonce_challenge | partial_decrypt | http_range_source)
+    partial_decrypt)
+      # Probe the CLI flags directly (opentdf/platform#4362) rather than
+      # sdk.SupportedFeatures(), which lives in the sdk module and lags
+      # otdfctl's own flags. Matches js/cli.sh.
+      set -o pipefail
+      "${cmd[@]}" help decrypt | grep -- '--offset'
+      exit $?
+      ;;
+    dpop | dpop_nonce_challenge | http_range_source)
       set -o pipefail
       "${cmd[@]}" --version --json | jq -e --arg f "$2" '.supported_features |
  index($f)'
