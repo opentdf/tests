@@ -810,3 +810,92 @@ class TestClockSkewEstimation:
         resolved_no_adj = asserter._resolve_since(mark, apply_skew_adjustment=False)
         assert resolved_no_adj is not None
         assert resolved_no_adj == mark_time
+
+
+class TestAttributeCreateAuditGuard:
+    """Regression tests for test_self.test_attribute_create audit value checks."""
+
+    def test_attribute_create_passes_when_audit_disabled(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Disabled audit collection must not fail the embedded-values assertion."""
+        from types import SimpleNamespace
+
+        import test_self
+
+        fake_ns = SimpleNamespace(id="ns-123")
+        created = iter([SimpleNamespace(id="attr-1"), SimpleNamespace(id="attr-2")])
+        fake_otdfctl = SimpleNamespace(
+            namespace_create=lambda _name: fake_ns,
+            attribute_create=lambda _ns, _name, _rule, _values: next(created),
+        )
+        monkeypatch.setattr(test_self, "otdfctl", fake_otdfctl)
+
+        # Disabled asserter (mirrors platform < v0.10.0 or --no-audit-logs)
+        test_self.test_attribute_create(AuditLogAsserter(None))
+
+    def test_attribute_create_enforces_values_when_audit_enabled(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Enabled audit collection still asserts at least 6 embedded values."""
+        from types import SimpleNamespace
+
+        import test_self
+
+        collector = AuditLogCollector(platform_dir=tmp_path, services=["kas"])
+        collector.start_time = datetime.now()
+        now = datetime.now()
+
+        def make_event(
+            object_type: str, object_id: str, values: list[str] | None = None
+        ) -> LogEntry:
+            audit_payload: dict[str, object] = {
+                "object": {"type": object_type, "id": object_id},
+                "action": {"type": "create", "result": "success"},
+                "actor": {"id": "test-actor"},
+                "clientInfo": {"platform": "policy"},
+            }
+            if values is not None:
+                audit_payload["original"] = {"values": values}
+            return LogEntry(
+                timestamp=now,
+                raw_line=json.dumps(
+                    {
+                        "time": "2024-01-15T10:30:00Z",
+                        "level": "AUDIT",
+                        "msg": "policy crud",
+                        "audit": audit_payload,
+                    }
+                ),
+                service_name="kas",
+            )
+
+        collector._buffer.append(make_event("namespace", "ns-123"))
+        collector._buffer.append(
+            make_event("attribute_definition", "attr-1", ["1", "2"])
+        )
+        collector._buffer.append(
+            make_event("attribute_definition", "attr-2", ["1", "2"])
+        )
+
+        fake_ns = SimpleNamespace(id="ns-123")
+        created = iter([SimpleNamespace(id="attr-1"), SimpleNamespace(id="attr-2")])
+        fake_otdfctl = SimpleNamespace(
+            namespace_create=lambda _name: fake_ns,
+            attribute_create=lambda _ns, _name, _rule, _values: next(created),
+        )
+        monkeypatch.setattr(test_self, "otdfctl", fake_otdfctl)
+
+        # Only 4 values total -> must fail when audit collection is enabled
+        with pytest.raises(
+            AssertionError,
+            match=r"Expected at least 6 values in attribute_definition events\. Got 4",
+        ):
+            test_self.test_attribute_create(AuditLogAsserter(collector))
+
+        # Add 2 more values (6 total) -> must pass
+        collector._buffer.append(
+            make_event("attribute_definition", "attr-3", ["3", "4"])
+        )
+        created = iter([SimpleNamespace(id="attr-1"), SimpleNamespace(id="attr-2")])
+        test_self.test_attribute_create(AuditLogAsserter(collector))
