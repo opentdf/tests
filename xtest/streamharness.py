@@ -26,6 +26,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import tempfile
@@ -737,17 +738,59 @@ def _drain(path: Path, consumer: Consumer[object], pump: _Pump) -> None:
         os.close(fd)
 
 
-def _read_stderr(fh: IO[bytes]) -> str:
-    """Read up to ``_CAPTURE_BYTES`` from each end of ``fh``."""
-    size = fh.seek(0, os.SEEK_END)
-    fh.seek(0)
-    if size <= 2 * _CAPTURE_BYTES:
-        return fh.read().decode(errors="replace")
-    head = fh.read(_CAPTURE_BYTES)
-    fh.seek(size - _CAPTURE_BYTES)
-    tail = fh.read(_CAPTURE_BYTES)
-    gap = f"\n[... {size - 2 * _CAPTURE_BYTES} bytes elided ...]\n".encode()
-    return (head + gap + tail).decode(errors="replace")
+class _StderrCapture:
+    """Drain a CLI's stderr pipe while keeping at most ``2 * _CAPTURE_BYTES``."""
+
+    def __init__(self, limit: int = _CAPTURE_BYTES) -> None:
+        self._limit = limit
+        self._head = bytearray()
+        self._tail = bytearray()
+        self._total = 0
+        self._lock = threading.Lock()
+
+    def feed(self, chunk: bytes) -> None:
+        with self._lock:
+            self._total += len(chunk)
+            head_room = self._limit - len(self._head)
+            if head_room > 0:
+                self._head.extend(chunk[:head_room])
+                chunk = chunk[head_room:]
+            if chunk:
+                if len(chunk) >= self._limit:
+                    self._tail = bytearray(chunk[-self._limit :])
+                else:
+                    self._tail.extend(chunk)
+                    excess = len(self._tail) - self._limit
+                    if excess > 0:
+                        del self._tail[:excess]
+
+    def drain(self, stream: IO[bytes]) -> None:
+        fd = stream.fileno()
+        try:
+            while data := os.read(fd, _CHUNK):
+                self.feed(data)
+        except OSError:
+            pass
+        finally:
+            stream.close()
+
+    def text(self) -> str:
+        with self._lock:
+            elided = self._total - len(self._head) - len(self._tail)
+            if elided <= 0:
+                return (self._head + self._tail).decode(errors="replace")
+            gap = f"\n[... {elided} bytes elided ...]\n".encode()
+            return (self._head + gap + self._tail).decode(errors="replace")
+
+
+def _kill_pgid(pgid: int) -> None:
+    """Terminate a CLI process group that outlived its leader."""
+    if pgid <= 0 or pgid == os.getpgrp():
+        return
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except OSError:
+        pass
 
 
 def _du(root: Path, *, ignore_prefix: str | None = None) -> int:
@@ -892,12 +935,16 @@ def run[T](
     stored: FullFile | None = None
     threads: list[threading.Thread] = []
     succeeded = False
-    with tempfile.TemporaryFile() as err_file:
+    orig: BaseException | None = None
+    stderr_capture = _StderrCapture()
+    try:
         try:
             scratch.mkdir(parents=True, exist_ok=True)
             rundir = Path(tempfile.mkdtemp(prefix="run-", dir=scratch))
             tmp = rundir / "tmp"
             tmp.mkdir()
+            meter = _ScratchMeter(scratch, rundir, tmp, budget, pump)
+            meter.sample()
             source: Source | None = None
             if route.src == "fifo":
                 if isinstance(src, Path):
@@ -914,23 +961,30 @@ def run[T](
                 with src_path.open("wb") as f:
                     for chunk in _chunks(src):
                         f.write(chunk)
+                        if budget.max_scratch_bytes is not None:
+                            f.flush()
+                            meter.sample()
+                meter.sample()
             dst_path = rundir / dst_name
             if route.dst == "fifo":
                 os.mkfifo(dst_path)
 
             argv, overrides = command(src_path, dst_path)
-            meter = _ScratchMeter(scratch, rundir, tmp, budget, pump)
-            meter.sample()
 
             result_path = rundir / "rusage"
             proc = subprocess.Popen(
                 launcher_command(result_path, budget.timeout_s, argv),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
-                stderr=err_file,
+                stderr=subprocess.PIPE,
                 env=_child_env(overrides, tmp),
             )
-            threads = [meter.start()]
+            err_stream = proc.stderr
+            assert err_stream is not None
+            threads = [
+                meter.start(),
+                pump.thread(lambda: stderr_capture.drain(err_stream)),
+            ]
             if source is not None:
                 fed = source
                 threads.append(pump.thread(lambda: _feed(src_path, fed, pump)))
@@ -943,7 +997,15 @@ def run[T](
             for t in threads:
                 t.join(max(0.0, deadline - time.monotonic()))
             stuck = sum(t.is_alive() for t in threads)
-            stderr = _read_stderr(err_file)
+            if stuck:
+                try:
+                    pgid = read_reading(result_path, argv).pgid
+                except MeasurementError:
+                    pgid = 0
+                _kill_pgid(pgid)
+                for t in threads:
+                    t.join(timeout=1.0)
+            stderr = stderr_capture.text()
 
             if pump.cause is not None:
                 if isinstance(pump.cause, StreamTimeout):
@@ -1039,6 +1101,9 @@ def run[T](
                 peak_tmp_bytes=meter.peak_tmp,
                 stderr=stderr,
             )
+        except BaseException as e:
+            orig = e
+            raise
         finally:
             pump.abort.set()
             pump.child_done.set()
@@ -1046,9 +1111,22 @@ def run[T](
                 stop_launcher(proc)
             for t in threads:
                 t.join(timeout=1.0)
+            if (
+                proc is not None
+                and proc.stderr is not None
+                and not proc.stderr.closed
+                and not any(t.is_alive() for t in threads)
+            ):
+                proc.stderr.close()
             if stored is not None and not any(t.is_alive() for t in threads):
                 stored.close()
             if not succeeded:
-                _abort(dst)
-            if rundir is not None:
-                shutil.rmtree(rundir, ignore_errors=True)
+                try:
+                    _abort(dst)
+                except Exception as abort_err:
+                    if orig is None:
+                        raise
+                    orig.add_note(f"consumer abort also failed: {abort_err!r}")
+    finally:
+        if rundir is not None:
+            shutil.rmtree(rundir, ignore_errors=True)

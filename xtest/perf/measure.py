@@ -287,6 +287,7 @@ class Reading:
     floor_bytes: int
     timed_out: int
     exec_errno: int
+    pgid: int = 0
 
     @property
     def max_rss_bytes(self) -> int:

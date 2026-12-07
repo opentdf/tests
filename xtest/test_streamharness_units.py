@@ -615,3 +615,150 @@ def test_wait_escalates_to_sigkill_after_term_grace_when_aborted(
         assert sh._wait(proc, pump, timeout_s=3600.0) is True
         assert time.monotonic() - started < 5.0
         assert proc.returncode == -signal.SIGKILL
+
+
+def test_stderr_capture_bounds_memory_and_elides_middle(tmp_path: Path):
+    cap = sh._StderrCapture(limit=8)
+    cap.feed(b"01234567")
+    assert cap.text() == "01234567"
+    cap.feed(b"89abcdef")
+    assert cap.text() == "0123456789abcdef"
+    cap.feed(b"XYZ")
+    assert cap.text() == "01234567\n[... 3 bytes elided ...]\nbcdefXYZ"
+
+    # End-to-end: a noisy CLI emits far more than 2 * _CAPTURE_BYTES on stderr
+    # and exits non-zero; run() keeps head + elision marker + tail without
+    # touching scratch.
+    noisy_script = (
+        "import sys; "
+        "sys.stderr.write('HEAD:' + 'a' * 65536 + ':TAIL\\n'); "
+        "sys.stderr.flush(); sys.exit(1)"
+    )
+
+    def noisy_cmd(_src: Path, _dst: Path) -> tuple[list[str], dict[str, str]]:
+        return [sys.executable, "-c", noisy_script], {}
+
+    with pytest.raises(ChildFailed) as exc:
+        sh.run(
+            noisy_cmd,
+            src=Plaintext(1024),
+            dst=CountedSink(),
+            scratch=tmp_path,
+        )
+    msg = str(exc.value)
+    assert "HEAD:" in msg
+    assert "bytes elided" in msg
+    assert ":TAIL" in msg
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_file_input_materialization_enforces_scratch_budget(tmp_path: Path):
+    real = Plaintext(10 << 20)
+    bytes_read = 0
+
+    class CountingSource:
+        length = real.length
+
+        def check(self, start: int, end: int) -> None:
+            real.check(start, end)
+
+        def read(self, start: int, end: int) -> bytes:
+            nonlocal bytes_read
+            data = real.read(start, end)
+            bytes_read += len(data)
+            return data
+
+    cli_called = False
+
+    def should_not_run(src: Path, dst: Path) -> tuple[list[str], dict[str, str]]:
+        nonlocal cli_called
+        cli_called = True
+        return fake("encrypt")(src, dst)
+
+    with pytest.raises(StreamError, match="scratch reached .* over the budget's"):
+        sh.run(
+            should_not_run,
+            src=CountingSource(),
+            dst=CountedSink(),
+            route=Route("file", "fifo"),
+            scratch=tmp_path,
+            budget=Budget(max_scratch_bytes=2 << 20),
+        )
+    assert not cli_called
+    assert bytes_read < real.length
+    assert list(tmp_path.iterdir()) == []
+
+    # An input within the scratch limit still materializes and reaches the CLI.
+    enc = sh.run(
+        fake("encrypt"),
+        src=Plaintext(N),
+        dst=CountedSink(plaintext_length=N),
+        route=Route("file", "fifo"),
+        scratch=tmp_path,
+        budget=Budget(max_scratch_bytes=2 << 20),
+    )
+    assert enc.result.manifest.plaintext_length == N
+
+
+def test_surviving_descendant_holding_fifo_is_killed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(sh, "_JOIN_S", 0.2)
+    pidfile = tmp_path.parent / f"{tmp_path.name}-descendant.pid"
+    script = (
+        "import os, subprocess, sys; "
+        "src, dst = sys.argv[1], sys.argv[2]; "
+        "open(src, 'rb').read(); "
+        "fd = os.open(dst, os.O_WRONLY); "
+        "child = subprocess.Popen("
+        "[sys.executable, '-c', 'import time; time.sleep(60)'], "
+        "pass_fds=(fd,)); "
+        "os.close(fd); "
+        f"open({str(pidfile)!r}, 'w').write(f'{{child.pid}}\\n')"
+    )
+
+    def leak_cmd(src: Path, dst: Path) -> tuple[list[str], dict[str, str]]:
+        return [sys.executable, "-c", script, str(src), str(dst)], {}
+
+    with pytest.raises(StreamError, match="descendant is holding a FIFO open"):
+        sh.run(
+            leak_cmd,
+            src=Plaintext(1024),
+            dst=CountedSink(),
+            scratch=tmp_path,
+        )
+
+    descendant_pid = int(pidfile.read_text())
+    deadline = time.monotonic() + 2.0
+    while True:
+        try:
+            os.kill(descendant_pid, 0)
+        except ProcessLookupError:
+            break
+        assert time.monotonic() < deadline, (
+            f"descendant {descendant_pid} survived run()"
+        )
+        time.sleep(0.02)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_rundir_removed_and_original_error_preserved_when_abort_fails(tmp_path: Path):
+    class BrokenAbort:
+        def write(self, data: bytes) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+        def abort(self) -> None:
+            raise OSError("flush failed during abort")
+
+    with pytest.raises(ChildFailed, match="boom") as exc:
+        sh.run(
+            fake("decrypt", FAKE="fail"),
+            src=Plaintext(N),
+            dst=BrokenAbort(),
+            scratch=tmp_path,
+        )
+    assert any("consumer abort also failed" in n for n in exc.value.__notes__)
+    assert list(tmp_path.iterdir()) == []

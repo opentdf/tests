@@ -33,7 +33,7 @@ child's own process group.
 One line of space-separated integers is written to ``<result-file>``::
 
     <status> <wall_ns> <utime_us> <stime_us> <maxrss_raw> <floor_bytes>
-    <timed_out> <exec_errno>
+    <timed_out> <exec_errno> <pgid>
 
 ``maxrss_raw`` is passed through in whatever unit the platform uses; the caller
 normalizes it. ``floor_bytes`` is already bytes. ``status`` is -1 if a signal
@@ -191,6 +191,7 @@ def main(argv: list[str]) -> int:
         floor,
         int(timed_out),
         int(exec_errno),
+        pid,
     )
     with open(result_path, "w") as f:
         f.write(" ".join(str(v) for v in fields))
