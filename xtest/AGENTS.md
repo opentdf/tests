@@ -33,11 +33,11 @@ pytestmark = pytest.mark.core
 | Tier | Needs | Run by |
 |------|-------|--------|
 | `units` | Nothing: no platform, no SDK builds. Implied by a `*_units.py` file name. | `check.yml`, every PR |
-| `harness` | Platform; tests the harness itself. | `xtest.yml` helper step |
+| `harness` | Platform (+ SDKs); serial (no `pytest-xdist`), for harness self-tests and resource-sampled controls. | `xtest.yml` helper step |
 | `core` | Platform + SDKs, platform's own KAS. | `xtest.yml` standard step |
 | `legacy` | Golden TDFs and their keys. Decrypt-only. | `xtest.yml` legacy step |
 | `multikas` | KAS alpha..delta and km1..km3. | `xtest.yml` ABAC step |
-| `benchmark`, `zip64` | `--bench` / `--sizes medium`. | nightly jobs |
+| `benchmark`, `zip64` | `--bench` / `--sizes medium` (serial, `/mnt` scratch). | nightly jobs |
 
 Pick the tier by what the test needs, not by topic: `test_pqc.py` is
 `multikas` because of its KAS fixtures, not because PQC is about ABAC.

@@ -21,9 +21,14 @@ that is holding nothing, which is what this one is for.
 Its own RSS is the floor under every reading it produces, so it reports that
 alongside them: a measurement sitting at the floor is censored, not small.
 
-Private protocol -- :mod:`perf.measure` is the only caller::
+Private protocol -- :mod:`perf.measure` is the entry point::
 
     <python> -I -S _launcher.py <result-file> <timeout|-> <cmd> [args...]
+
+SIGTERM and SIGINT end the run the way the timeout does: the measured process
+group is killed and the result written, with ``timed_out`` set. Callers send
+SIGTERM to abort a run early; SIGINT is a Ctrl-C, which never reaches the
+child's own process group.
 
 One line of space-separated integers is written to ``<result-file>``::
 
@@ -31,13 +36,19 @@ One line of space-separated integers is written to ``<result-file>``::
     <timed_out> <exec_errno>
 
 ``maxrss_raw`` is passed through in whatever unit the platform uses; the caller
-normalizes it. ``floor_bytes`` is already bytes.
+normalizes it. ``floor_bytes`` is already bytes. ``status`` is -1 if a signal
+arrives after ``wait4`` reaps the child but before its exit status is saved;
+the caller must reject that reading.
 """
 
 import os
 import signal
 import sys
 import time
+
+#: Signals that stop the run early. Nothing else would kill the child's group.
+_STOP = {signal.SIGTERM, signal.SIGINT}
+_ALL_STOP = _STOP | {signal.SIGALRM}
 
 
 class _Timeout(Exception):
@@ -46,6 +57,21 @@ class _Timeout(Exception):
 
 def _on_alarm(_signum: int, _frame: object) -> None:
     raise _Timeout
+
+
+def _silence(timeout: float | None) -> None:
+    """Block and ignore every stop/alarm signal, swallowing any late delivery."""
+    while True:
+        try:
+            signal.pthread_sigmask(signal.SIG_BLOCK, _ALL_STOP)
+            break
+        except _Timeout:
+            pass
+    if timeout is not None:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, signal.SIG_IGN)
+    for signum in _STOP:
+        signal.signal(signum, signal.SIG_IGN)
 
 
 def _current_rss_bytes() -> int:
@@ -62,12 +88,13 @@ def _current_rss_bytes() -> int:
     return pages * os.sysconf("SC_PAGE_SIZE")
 
 
-def _spawn(command: list[str], err_w: int) -> int:
-    """Fork and exec ``command``, reporting a failed exec down ``err_w``."""
+def _spawn(command: list[str], err_w: int, mask: set[int | signal.Signals]) -> int:
+    """Fork and exec ``command`` with signal ``mask``; report a failed exec down ``err_w``."""
     pid = os.fork()
     if pid != 0:
         return pid
     try:
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
         # Its own process group, so a timeout kills the whole tree instead of
         # just the shim -- leaving a wedged JVM behind would hold the runner
         # until the job timeout.
@@ -106,33 +133,50 @@ def main(argv: list[str]) -> int:
 
     floor = _current_rss_bytes()
     started = time.perf_counter_ns()
-    pid = _spawn(command, err_w)
+    # The child leads its own process group, so a stop signal that ended only
+    # this process would orphan it. Held off (alongside SIGALRM) until the
+    # handler that kills the group is in place inside the try block.
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, _ALL_STOP)
+    pid = _spawn(command, err_w, mask)
     os.close(err_w)
 
     timed_out = False
+    for signum in _STOP:
+        signal.signal(signum, _on_alarm)
     if timeout is not None:
         signal.signal(signal.SIGALRM, _on_alarm)
         signal.setitimer(signal.ITIMER_REAL, timeout)
+    reaped = None
     try:
-        _, status, ru = os.wait4(pid, 0)
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+        reaped = os.wait4(pid, 0)
     except _Timeout:
-        timed_out = True
-        _kill_tree(pid)
-        _, status, ru = os.wait4(pid, 0)
-    finally:
-        if timeout is not None:
-            # The alarm can fire between wait4 returning and the disarm below.
-            # That is not a timeout -- the child already exited on its own --
-            # but an escaping _Timeout would skip the result file entirely, and
-            # measure() reads a missing file as "the launcher did not report".
-            # A run that finished just under the limit would be reported as a
-            # measurement failure. Swallow the late alarm and silence any
-            # further one before the report is written.
+        # Disarm SIGALRM as well as _STOP immediately: if SIGTERM arrived just
+        # before the timer expired, a live ITIMER_REAL would otherwise raise a
+        # second uncaught _Timeout while killing and reaping the child group.
+        _silence(timeout)
+        if reaped is None:
+            timed_out = True
+            _kill_tree(pid)
             try:
-                signal.setitimer(signal.ITIMER_REAL, 0)
-            except _Timeout:
-                pass
-            signal.signal(signal.SIGALRM, signal.SIG_IGN)
+                reaped = os.wait4(pid, 0)
+            except ChildProcessError:
+                # Signal fired in the window after C wait4() reaped pid and
+                # before Python bound `reaped`. The exit status is lost: use
+                # -1 so the caller rejects this measurement instead of
+                # treating a potentially failed command as successful. This
+                # launcher only spawns one child, so RUSAGE_CHILDREN still
+                # holds that child's accounting.
+                import resource
+
+                timed_out = False
+                reaped = (pid, -1, resource.getrusage(resource.RUSAGE_CHILDREN))
+    finally:
+        # An alarm or stop signal can fire between wait4 returning and here.
+        # That is not a timeout -- the child already exited on its own --
+        # and letting _Timeout escape would skip writing result_path.
+        _silence(timeout)
+    _, status, ru = reaped
     elapsed = time.perf_counter_ns() - started
 
     exec_errno = os.read(err_r, 32) or b"0"

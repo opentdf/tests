@@ -123,6 +123,7 @@ class TestAuditLogAsserter:
         collector._disabled = True
         asserter = AuditLogAsserter(collector)
 
+        assert not asserter.is_enabled
         result = asserter.assert_contains("anything")
         assert result == []
 
@@ -130,6 +131,7 @@ class TestAuditLogAsserter:
         """Test asserter handles None collector gracefully."""
         asserter = AuditLogAsserter(None)
 
+        assert not asserter.is_enabled
         result = asserter.assert_contains("anything")
         assert result == []
 

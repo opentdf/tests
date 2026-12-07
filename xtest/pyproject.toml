@@ -24,6 +24,7 @@ dependencies = [
     "requests>=2.34.2",
     "numpy>=2.5.4",
     "scipy>=1.18.1",
+    "ijson>=3.4.0",
 ]
 
 [project.optional-dependencies]
@@ -63,8 +64,11 @@ known-first-party = [
     "otdfctl",
     "assertions",
     "fixtures",
+    "nfsmount",
     "perf",
+    "rangeserve",
     "sizes",
+    "streamharness",
     "zipinspect",
     "zipmutate",
     "zipreport",
@@ -94,12 +98,12 @@ markers = [
     # selects by tier with -m rather than by file name. benchmark and zip64
     # below are tiers too.
     "units: offline harness tests; no platform, no SDK builds (implied by *_units.py)",
-    "harness: harness self-tests against a running platform",
+    "harness: serial harness self-tests and resource-sampled SDK controls against a running platform",
     "core: cross-SDK tests against the platform's own KAS",
     "legacy: golden TDF decryption; needs the golden keys loaded",
     "multikas: needs the alpha..delta and km1..km3 KAS instances",
     "benchmark: paired A/B performance cell; only collected under --bench",
     "no_audit_logs: opt this test out of the default audit-log assertions",
-    "zip64: multi-GiB ZIP64 boundary cell; only collected when --sizes reaches 2**31",
+    "zip64: serial multi-GiB cell (ZIP64 boundary and large-payload controls); only collected when --sizes reaches 2**31",
     "zip_conformance: fast structural/adversarial ZIP-layout conformance cell; collected by default",
 ]

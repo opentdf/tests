@@ -11,6 +11,7 @@ unit test, and ``zipfile`` will not emit a 32-bit field holding a value in
 ``[2**31, 2**32)`` on request -- which is the encoding under test.
 """
 
+import os
 import struct
 import zipfile
 from pathlib import Path
@@ -20,6 +21,7 @@ from typing import cast
 import pytest
 
 import conftest
+import test_zip64
 import zipinspect
 from sizes import MEDIUM_BYTES, ZIP64_WINDOW_HIGH, ZIP64_WINDOW_LOW
 from zipinspect import ZIP64_SENTINEL_32, MalformedZipError
@@ -806,3 +808,27 @@ class TestConformanceAssertions:
         text = zipinspect.describe(zipinspect.central_directory(p).entries)
         assert "0.manifest.json" in text
         assert str(MEDIUM_BYTES) in text
+
+
+class TestRuntimeHeadroom:
+    """Heap overrides belong to test_zip64, not to every ``-m zip64`` suite."""
+
+    def test_sets_defaults_when_unset_and_restores_on_teardown(self) -> None:
+        with pytest.MonkeyPatch.context() as outer:
+            outer.delenv("JAVA_TOOL_OPTIONS", raising=False)
+            outer.delenv("NODE_OPTIONS", raising=False)
+            with pytest.MonkeyPatch.context() as inner:
+                test_zip64.apply_runtime_headroom(inner)
+                assert os.environ["JAVA_TOOL_OPTIONS"] == "-Xmx6g"
+                assert os.environ["NODE_OPTIONS"] == "--max-old-space-size=8192"
+            assert "JAVA_TOOL_OPTIONS" not in os.environ
+            assert "NODE_OPTIONS" not in os.environ
+
+    def test_preserves_caller_supplied_overrides(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("JAVA_TOOL_OPTIONS", "-Xmx2g")
+        monkeypatch.setenv("NODE_OPTIONS", "--max-old-space-size=4096")
+        test_zip64.apply_runtime_headroom(monkeypatch)
+        assert os.environ["JAVA_TOOL_OPTIONS"] == "-Xmx2g"
+        assert os.environ["NODE_OPTIONS"] == "--max-old-space-size=4096"
