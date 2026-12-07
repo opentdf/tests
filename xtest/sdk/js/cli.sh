@@ -62,9 +62,13 @@ if [[ "$1" == "supports" ]]; then
       exit $?
       ;;
     assertion_selected_key_only)
-      # DSPX-4686: force for branch builds until a fixed release can be gated.
-      echo "assertion_selected_key_only is force-only until a release ships"
-      exit 1
+      # DSPX-4686: @opentdf/sdk v0.23.0 is the latest release before the fix
+      # (opentdf/web-sdk#1137, merged); require the check on every later
+      # release to prevent regressions. Force the gate for branch builds that
+      # contain the fix but still report 0.23.0.
+      set -o pipefail
+      "$CLI" --version | jq -re '.["@opentdf/sdk"]' | awk -F. '{ if ($1 > 0 || ($1 == 0 && $2 > 23) || ($1 == 0 && $2 == 23 && $3 > 0)) exit 0; else exit 1; }'
+      exit $?
       ;;
     autoconfigure | ns_grants)
       set -o pipefail
