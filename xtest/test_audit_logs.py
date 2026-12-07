@@ -145,9 +145,18 @@ class TestParsedAuditEvent:
         policy_uuid: str = "test-uuid-123",
         key_id: str = "test-key",
         algorithm: str = "AES-256-GCM",
+        session_key_type: str | None = None,
         attr_fqns: list[str] | None = None,
     ) -> str:
         """Create a mock rewrap audit log JSON string."""
+        event_metadata: dict[str, str] = {
+            "keyID": key_id,
+            "algorithm": algorithm,
+            "tdfFormat": "ztdf",
+            "policyBinding": "test-binding",
+        }
+        if session_key_type is not None:
+            event_metadata["sessionKeyType"] = session_key_type
         return json.dumps(
             {
                 "time": "2024-01-15T10:30:00Z",
@@ -165,12 +174,7 @@ class TestParsedAuditEvent:
                     },
                     "action": {"type": "rewrap", "result": result},
                     "actor": {"id": "test-actor", "attributes": []},
-                    "eventMetaData": {
-                        "keyID": key_id,
-                        "algorithm": algorithm,
-                        "tdfFormat": "ztdf",
-                        "policyBinding": "test-binding",
-                    },
+                    "eventMetaData": event_metadata,
                     "clientInfo": {
                         "platform": "kas",
                         "userAgent": "test-agent",
@@ -390,6 +394,73 @@ class TestParsedAuditEvent:
             attr_fqns=["https://example.com/attr/missing/value/attr"],
         )
 
+    def test_parse_rewrap_session_key_type(self) -> None:
+        """Test ParsedAuditEvent.session_key_type extracts eventMetaData.sessionKeyType."""
+        asserter = AuditLogAsserter(None)
+
+        with_type = asserter.parse_audit_log(
+            LogEntry(
+                timestamp=datetime.now(),
+                raw_line=self._make_rewrap_audit_log(session_key_type="mlkem:1024"),
+                service_name="kas",
+            )
+        )
+        assert with_type is not None
+        assert with_type.session_key_type == "mlkem:1024"
+
+        without_type = asserter.parse_audit_log(
+            LogEntry(
+                timestamp=datetime.now(),
+                raw_line=self._make_rewrap_audit_log(session_key_type=None),
+                service_name="kas",
+            )
+        )
+        assert without_type is not None
+        assert without_type.session_key_type is None
+
+    def test_matches_rewrap_with_session_key_type(self) -> None:
+        """Test ParsedAuditEvent.matches_rewrap filters by session_key_type."""
+        asserter = AuditLogAsserter(None)
+
+        mlkem_event = asserter.parse_audit_log(
+            LogEntry(
+                timestamp=datetime.now(),
+                raw_line=self._make_rewrap_audit_log(
+                    result="success",
+                    policy_uuid="pol-1",
+                    key_id="k1",
+                    session_key_type="mlkem:1024",
+                ),
+                service_name="kas-km1",
+            )
+        )
+        assert mlkem_event is not None
+        assert mlkem_event.matches_rewrap(
+            result="success", policy_uuid="pol-1", session_key_type="mlkem:1024"
+        )
+        assert not mlkem_event.matches_rewrap(
+            result="success", policy_uuid="pol-1", session_key_type="rsa:4096"
+        )
+        assert mlkem_event.matches_rewrap(result="success", policy_uuid="pol-1")
+
+        # Event lacking sessionKeyType must not match when a specific type is requested
+        legacy_event = asserter.parse_audit_log(
+            LogEntry(
+                timestamp=datetime.now(),
+                raw_line=self._make_rewrap_audit_log(
+                    result="success",
+                    policy_uuid="pol-1",
+                    session_key_type=None,
+                ),
+                service_name="kas",
+            )
+        )
+        assert legacy_event is not None
+        assert not legacy_event.matches_rewrap(
+            result="success", session_key_type="rsa:2048"
+        )
+        assert legacy_event.matches_rewrap(result="success")
+
     def test_matches_policy_crud(self) -> None:
         """Test ParsedAuditEvent.matches_policy_crud."""
         raw_line = self._make_policy_crud_log(
@@ -578,6 +649,75 @@ class TestAuditLogAsserterEnhanced:
         )
         assert len(events) == 1
         assert events[0].object_id == "ns-uuid-1"
+
+    def test_assert_rewrap_success_filters_by_session_key_type(
+        self, tmp_path: Path
+    ) -> None:
+        """Test assert_rewrap_success distinguishes events by sessionKeyType."""
+        collector = AuditLogCollector(
+            platform_dir=tmp_path, services=["kas-km1", "kas-km3"]
+        )
+        collector.start_time = datetime.now()
+        now = datetime.now()
+
+        for service, key_id, session_key_type in (
+            ("kas-km1", "key-km1", "mlkem:1024"),
+            ("kas-km3", "key-km3", "rsa:4096"),
+        ):
+            line = json.dumps(
+                {
+                    "time": "2024-01-15T10:30:00Z",
+                    "level": "AUDIT",
+                    "msg": "rewrap",
+                    "audit": {
+                        "object": {
+                            "type": "key_object",
+                            "id": "split-policy-uuid",
+                            "attributes": {"attrs": [], "assertions": []},
+                        },
+                        "action": {"type": "rewrap", "result": "success"},
+                        "actor": {"id": "actor-1", "attributes": []},
+                        "eventMetaData": {
+                            "keyID": key_id,
+                            "algorithm": "AES-256-GCM",
+                            "sessionKeyType": session_key_type,
+                        },
+                        "clientInfo": {"platform": "kas"},
+                        "requestId": f"req-{key_id}",
+                    },
+                }
+            )
+            collector._buffer.append(LogEntry(now, line, service))
+
+        asserter = AuditLogAsserter(collector)
+
+        mlkem_events = asserter.assert_rewrap_success(
+            policy_uuid="split-policy-uuid",
+            session_key_type="mlkem:1024",
+            min_count=1,
+            timeout=0.1,
+        )
+        assert len(mlkem_events) == 1
+        assert mlkem_events[0].key_id == "key-km1"
+        assert mlkem_events[0].session_key_type == "mlkem:1024"
+
+        rsa4096_events = asserter.assert_rewrap_success(
+            policy_uuid="split-policy-uuid",
+            session_key_type="rsa:4096",
+            min_count=1,
+            timeout=0.1,
+        )
+        assert len(rsa4096_events) == 1
+        assert rsa4096_events[0].key_id == "key-km3"
+        assert rsa4096_events[0].session_key_type == "rsa:4096"
+
+        with pytest.raises(AssertionError, match="session_key_type=rsa:2048"):
+            asserter.assert_rewrap_success(
+                policy_uuid="split-policy-uuid",
+                session_key_type="rsa:2048",
+                min_count=1,
+                timeout=0.05,
+            )
 
 
 class TestClockSkewEstimation:
