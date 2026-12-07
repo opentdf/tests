@@ -92,6 +92,15 @@ if [ "$1" == "supports" ]; then
       java -jar "$SCRIPT_DIR"/cmdline.jar help decrypt | grep with-assertion-verification-keys
       exit $?
       ;;
+    assertion_selected_key_only)
+      # DSPX-4686: java-sdk v0.20.0 is the latest release before the fix
+      # (opentdf/java-sdk#434); require the check on every later release to
+      # prevent regressions. Force the gate for branch builds that contain
+      # the fix but still report 0.20.0.
+      set -o pipefail
+      java -jar "$SCRIPT_DIR"/cmdline.jar --version | jq -re .version | awk -F. '{ if ($1 > 0 || ($1 == 0 && $2 > 20) || ($1 == 0 && $2 == 20 && $3 > 0)) exit 0; else exit 1; }'
+      exit $?
+      ;;
     kasallowlist)
       set -o pipefail
       java -jar "$SCRIPT_DIR"/cmdline.jar help decrypt | grep kas-allowlist

@@ -135,6 +135,12 @@ container_type = Literal["ztdf"]
 feature_type = Literal[
     "assertions",
     "assertion_verification",
+    # DSPX-4686: the reader-selected key alone verifies an assertion binding.
+    # The cli.sh gates require this on every release after the latest unfixed
+    # release (go sdk > 0.36.0, java > 0.20.0, js > 0.23.0) to prevent
+    # regressions. Force it for unreleased branch builds that still report the
+    # prior release version: XT_FORCE_SUPPORTS=assertion_selected_key_only.
+    "assertion_selected_key_only",
     "attribute_traversal",
     "audit_logging",
     # Platform: rewrap audit events record the parsed client session-key type
