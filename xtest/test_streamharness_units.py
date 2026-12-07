@@ -762,3 +762,44 @@ def test_rundir_removed_and_original_error_preserved_when_abort_fails(tmp_path: 
         )
     assert any("consumer abort also failed" in n for n in exc.value.__notes__)
     assert list(tmp_path.iterdir()) == []
+
+
+def test_surviving_descendant_holding_stderr_on_file_route_is_diagnosed_and_killed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(sh, "_JOIN_S", 0.2)
+    pidfile = tmp_path.parent / f"{tmp_path.name}-stderr-descendant.pid"
+    script = (
+        "import subprocess, sys; "
+        "src, dst = sys.argv[1], sys.argv[2]; "
+        "open(dst, 'wb').write(open(src, 'rb').read()); "
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+        f"open({str(pidfile)!r}, 'w').write(f'{{child.pid}}\\n')"
+    )
+
+    def leak_stderr(src: Path, dst: Path) -> tuple[list[str], dict[str, str]]:
+        return [sys.executable, "-c", script, str(src), str(dst)], {}
+
+    with pytest.raises(
+        StreamError, match="descendant is holding the CLI's stderr open"
+    ):
+        sh.run(
+            leak_stderr,
+            src=Plaintext(1024),
+            dst=CountedSink(),
+            route=Route("file", "file"),
+            scratch=tmp_path,
+        )
+
+    descendant_pid = int(pidfile.read_text())
+    deadline = time.monotonic() + 2.0
+    while True:
+        try:
+            os.kill(descendant_pid, 0)
+        except ProcessLookupError:
+            break
+        assert time.monotonic() < deadline, (
+            f"descendant {descendant_pid} survived run()"
+        )
+        time.sleep(0.02)
+    assert list(tmp_path.iterdir()) == []

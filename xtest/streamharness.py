@@ -958,12 +958,20 @@ def run[T](
                 src_path = src.absolute()
             else:
                 src_path = rundir / src_name
+                base_scratch = meter.peak
+                written = 0
+                next_sample = time.monotonic() + _SCRATCH_SAMPLE_S
                 with src_path.open("wb") as f:
                     for chunk in _chunks(src):
                         f.write(chunk)
-                        if budget.max_scratch_bytes is not None:
+                        written += len(chunk)
+                        if budget.max_scratch_bytes is not None and (
+                            base_scratch + written > budget.max_scratch_bytes
+                            or time.monotonic() >= next_sample
+                        ):
                             f.flush()
                             meter.sample()
+                            next_sample = time.monotonic() + _SCRATCH_SAMPLE_S
                 meter.sample()
             dst_path = rundir / dst_name
             if route.dst == "fifo":
@@ -981,10 +989,8 @@ def run[T](
             )
             err_stream = proc.stderr
             assert err_stream is not None
-            threads = [
-                meter.start(),
-                pump.thread(lambda: stderr_capture.drain(err_stream)),
-            ]
+            err_thread = pump.thread(lambda: stderr_capture.drain(err_stream))
+            threads = [meter.start(), err_thread]
             if source is not None:
                 fed = source
                 threads.append(pump.thread(lambda: _feed(src_path, fed, pump)))
@@ -996,7 +1002,9 @@ def run[T](
             deadline = time.monotonic() + _JOIN_S
             for t in threads:
                 t.join(max(0.0, deadline - time.monotonic()))
-            stuck = sum(t.is_alive() for t in threads)
+            io_stuck = sum(t.is_alive() for t in threads if t is not err_thread)
+            err_stuck = err_thread.is_alive()
+            stuck = io_stuck + int(err_stuck)
             if stuck:
                 try:
                     pgid = read_reading(result_path, argv).pgid
@@ -1036,9 +1044,10 @@ def run[T](
                     f"exited {exit_code}: {_last_line(stderr)}\n--- stderr ---\n{stderr}"
                 )
             if stuck:
+                held = "a FIFO" if io_stuck else "the CLI's stderr"
                 raise StreamError(
                     f"{stuck} I/O thread(s) still blocked {_JOIN_S:g}s after the CLI "
-                    "exited; a descendant is holding a FIFO open"
+                    f"exited; a descendant is holding {held} open"
                 )
 
             if source is not None:
