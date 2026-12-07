@@ -269,30 +269,52 @@ class SourceReader:
         return self._source.read(start, self._pos)
 
 
-class _TailView:
-    """The rolling tail buffer, addressed by offsets into the whole stream."""
+class TailView:
+    """A rolling tail, optionally in ring order, addressed by stream offsets."""
 
-    def __init__(self, buf: bytearray, base: int):
-        self._buf, self._base, self._pos = buf, base, base
+    def __init__(
+        self,
+        buf: bytearray,
+        total: int,
+        *,
+        ring_start: int = 0,
+        head: bytearray | None = None,
+    ):
+        self._buf, self._base = buf, total - len(buf)
+        self._ring_start = ring_start
+        self._head = head
+        self._pos = self._base
 
     def seek(self, offset: int, /) -> int:
-        # The buffer covers the EOCD window, and a TDF's directory fits in it.
-        if offset < self._base:
-            raise zipinspect.MalformedZipError(
-                f"the ZIP points back to {offset}, before the buffered tail "
-                f"at {self._base}"
+        if offset < 0 or (
+            offset < self._base and (self._head is None or offset >= len(self._head))
+        ):
+            raise ManifestTooLarge(
+                f"the TDF reaches back to {offset}, but only the first "
+                f"{len(self._head) if self._head is not None else 0} bytes and "
+                f"bytes from {self._base} were kept; raise tail_ceiling"
             )
         self._pos = offset
         return offset
 
     def read(self, n: int, /) -> bytes:
-        start = self._pos - self._base
+        pos = self._pos
         self._pos += n
-        return bytes(self._buf[start : start + n])
+        if pos < self._base:
+            assert self._head is not None
+            return bytes(self._head[pos : pos + n])
+        start = pos - self._base
+        with memoryview(self._buf) as view:
+            if not self._ring_start or start >= len(view):
+                return bytes(view[start : start + n])
+            n = min(n, len(view) - start)
+            at = (self._ring_start + start) % len(view)
+            first = min(n, len(view) - at)
+            return bytes(view[at : at + first]) + bytes(view[: n - first])
 
 
 #: A local file header with the longest possible name.
-_HEAD_MAX = zipinspect.LOCAL_FILE_HEADER_FIXED_SIZE + 0xFFFF
+HEAD_MAX = zipinspect.LOCAL_FILE_HEADER_FIXED_SIZE + 0xFFFF
 
 
 class SparseSink:
@@ -347,8 +369,8 @@ class SparseSink:
         if self._done:
             raise ValueError("write to a closed SparseSink")
         if self._head is not None:
-            self._head += data[: _HEAD_MAX - len(self._head)]
-            if len(self._head) == _HEAD_MAX:
+            self._head += data[: HEAD_MAX - len(self._head)]
+            if len(self._head) == HEAD_MAX:
                 self._check_head()
         view = memoryview(data)
         start, end = self._pos, self._pos + len(data)
@@ -413,7 +435,7 @@ class SparseSink:
                 f"stream ended at {total}, before planned extent {self._plan[-1]}"
             )
         base = total - len(self._tail)
-        cd = zipinspect.read_central_directory(_TailView(self._tail, base), total)
+        cd = zipinspect.read_central_directory(TailView(self._tail, total), total)
         payload = next((e for e in cd.entries if e.name == "0.payload"), None)
         if payload is None:
             raise zipinspect.MalformedZipError("no 0.payload entry")
