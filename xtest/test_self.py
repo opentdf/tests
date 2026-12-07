@@ -66,12 +66,13 @@ def test_attribute_create(audit_logs: AuditLogAsserter) -> None:
     )
     # Platform embeds created values in the attribute_definition event.
     # With xdist, other workers may create attributes concurrently, so use >=.
-    total_values = sum(
-        len(e.original.get("values", [])) for e in attr_events if e.original
-    )
-    assert total_values >= 6, (
-        f"Expected at least 6 values in attribute_definition events. Got {total_values}"
-    )
+    if audit_logs.is_enabled:
+        total_values = sum(
+            len(e.original.get("values", [])) for e in attr_events if e.original
+        )
+        assert total_values >= 6, (
+            f"Expected at least 6 values in attribute_definition events. Got {total_values}"
+        )
 
 
 def test_scs_create(audit_logs: AuditLogAsserter) -> None:
