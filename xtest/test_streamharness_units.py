@@ -13,6 +13,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 import warnings
 import zipfile
@@ -803,3 +804,71 @@ def test_surviving_descendant_holding_stderr_on_file_route_is_diagnosed_and_kill
         )
         time.sleep(0.02)
     assert list(tmp_path.iterdir()) == []
+
+
+def test_interrupted_join_kills_descendant_holding_stderr_and_normal_run_skips_kill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    pidfile = tmp_path.parent / f"{tmp_path.name}-interrupted-stderr.pid"
+    script = (
+        "import subprocess, sys; "
+        "src, dst = sys.argv[1], sys.argv[2]; "
+        "open(dst, 'wb').write(open(src, 'rb').read()); "
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); "
+        f"open({str(pidfile)!r}, 'w').write(f'{{child.pid}}\\n')"
+    )
+
+    def leak_stderr(src: Path, dst: Path) -> tuple[list[str], dict[str, str]]:
+        return [sys.executable, "-c", script, str(src), str(dst)], {}
+
+    orig_join = threading.Thread.join
+    interrupted = False
+
+    def interrupt_once(self: threading.Thread, timeout: float | None = None) -> None:
+        nonlocal interrupted
+        if not interrupted and timeout is not None and timeout > 5.0:
+            interrupted = True
+            raise KeyboardInterrupt
+        orig_join(self, timeout)
+
+    monkeypatch.setattr(threading.Thread, "join", interrupt_once)
+    gc.collect()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", ResourceWarning)
+        with pytest.raises(KeyboardInterrupt):
+            sh.run(
+                leak_stderr,
+                src=Plaintext(1024),
+                dst=CountedSink(),
+                route=Route("file", "file"),
+                scratch=tmp_path,
+            )
+        gc.collect()
+
+    assert interrupted
+    assert not [w for w in caught if issubclass(w.category, ResourceWarning)]
+    descendant_pid = int(pidfile.read_text())
+    deadline = time.monotonic() + 2.0
+    while True:
+        try:
+            os.kill(descendant_pid, 0)
+        except ProcessLookupError:
+            break
+        assert time.monotonic() < deadline, (
+            f"descendant {descendant_pid} survived interrupted run()"
+        )
+        time.sleep(0.02)
+    assert list(tmp_path.iterdir()) == []
+
+    # Normal completed runs leave no live threads for finally and do not signal the group.
+    monkeypatch.setattr(threading.Thread, "join", orig_join)
+    killed: list[int] = []
+    monkeypatch.setattr(sh, "_kill_pgid", killed.append)
+    sh.run(
+        fake("encrypt"),
+        src=Plaintext(N),
+        dst=CountedSink(plaintext_length=N),
+        route=Route("file", "file"),
+        scratch=tmp_path,
+    )
+    assert killed == []

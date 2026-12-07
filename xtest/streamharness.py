@@ -932,6 +932,8 @@ def run[T](
     pump = _Pump()
     rundir: Path | None = None
     proc: subprocess.Popen[bytes] | None = None
+    argv: list[str] | None = None
+    result_path: Path | None = None
     stored: FullFile | None = None
     threads: list[threading.Thread] = []
     succeeded = False
@@ -990,7 +992,8 @@ def run[T](
             err_stream = proc.stderr
             assert err_stream is not None
             err_thread = pump.thread(lambda: stderr_capture.drain(err_stream))
-            threads = [meter.start(), err_thread]
+            threads.append(err_thread)
+            threads.append(meter.start())
             if source is not None:
                 fed = source
                 threads.append(pump.thread(lambda: _feed(src_path, fed, pump)))
@@ -1005,14 +1008,6 @@ def run[T](
             io_stuck = sum(t.is_alive() for t in threads if t is not err_thread)
             err_stuck = err_thread.is_alive()
             stuck = io_stuck + int(err_stuck)
-            if stuck:
-                try:
-                    pgid = read_reading(result_path, argv).pgid
-                except MeasurementError:
-                    pgid = 0
-                _kill_pgid(pgid)
-                for t in threads:
-                    t.join(timeout=1.0)
             stderr = stderr_capture.text()
 
             if pump.cause is not None:
@@ -1118,6 +1113,16 @@ def run[T](
             pump.child_done.set()
             if proc is not None and proc.poll() is None:
                 stop_launcher(proc)
+            if (
+                any(t.is_alive() for t in threads)
+                and result_path is not None
+                and argv is not None
+            ):
+                try:
+                    pgid = read_reading(result_path, argv).pgid
+                except MeasurementError:
+                    pgid = 0
+                _kill_pgid(pgid)
             for t in threads:
                 t.join(timeout=1.0)
             if (
