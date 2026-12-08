@@ -806,6 +806,75 @@ def test_surviving_descendant_holding_stderr_on_file_route_is_diagnosed_and_kill
     assert list(tmp_path.iterdir()) == []
 
 
+def test_recorded_stuck_reader_kills_descendant_after_reader_exits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(sh, "_JOIN_S", 0.1)
+    pidfile = tmp_path.parent / f"{tmp_path.name}-late-close.pid"
+    marker = tmp_path.parent / f"{tmp_path.name}-close-stderr"
+    child_script = (
+        "import os, pathlib, sys, time\n"
+        "marker = pathlib.Path(sys.argv[1])\n"
+        "while not marker.exists():\n"
+        "    time.sleep(0.01)\n"
+        "os.close(2)\n"
+        "time.sleep(60)\n"
+    )
+    script = (
+        "import subprocess, sys; "
+        "src, dst = sys.argv[1], sys.argv[2]; "
+        "open(dst, 'wb').write(open(src, 'rb').read()); "
+        f"child = subprocess.Popen([sys.executable, '-c', {child_script!r}, {str(marker)!r}]); "
+        f"open({str(pidfile)!r}, 'w').write(f'{{child.pid}}\\n')"
+    )
+
+    def leak_stderr(src: Path, dst: Path) -> tuple[list[str], dict[str, str]]:
+        return [sys.executable, "-c", script, str(src), str(dst)], {}
+
+    reader_done = threading.Event()
+    reader_threads: list[threading.Thread] = []
+    original_drain = sh._StderrCapture.drain
+    original_text = sh._StderrCapture.text
+
+    def drain(self: sh._StderrCapture, stream: sh.IO[bytes]) -> None:
+        reader_threads.append(threading.current_thread())
+        try:
+            original_drain(self, stream)
+        finally:
+            reader_done.set()
+
+    def text(self: sh._StderrCapture) -> str:
+        marker.touch()
+        assert reader_done.wait(2.0)
+        reader_threads[0].join(2.0)
+        assert not reader_threads[0].is_alive()
+        return original_text(self)
+
+    monkeypatch.setattr(sh._StderrCapture, "drain", drain)
+    monkeypatch.setattr(sh._StderrCapture, "text", text)
+    with pytest.raises(StreamError, match="descendant is holding the CLI's stderr"):
+        sh.run(
+            leak_stderr,
+            src=Plaintext(1024),
+            dst=CountedSink(),
+            route=Route("file", "file"),
+            scratch=tmp_path,
+        )
+
+    descendant_pid = int(pidfile.read_text())
+    deadline = time.monotonic() + 2.0
+    while True:
+        try:
+            os.kill(descendant_pid, 0)
+        except ProcessLookupError:
+            break
+        assert time.monotonic() < deadline, (
+            f"descendant {descendant_pid} survived run()"
+        )
+        time.sleep(0.02)
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_interrupted_join_kills_descendant_holding_stderr_and_normal_run_skips_kill(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):

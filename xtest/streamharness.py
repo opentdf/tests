@@ -936,6 +936,7 @@ def run[T](
     result_path: Path | None = None
     stored: FullFile | None = None
     threads: list[threading.Thread] = []
+    stuck = 0
     succeeded = False
     orig: BaseException | None = None
     stderr_capture = _StderrCapture()
@@ -1114,7 +1115,7 @@ def run[T](
             if proc is not None and proc.poll() is None:
                 stop_launcher(proc)
             if (
-                any(t.is_alive() for t in threads)
+                (stuck or any(t.is_alive() for t in threads))
                 and result_path is not None
                 and argv is not None
             ):
