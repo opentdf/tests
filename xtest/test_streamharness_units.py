@@ -17,12 +17,16 @@ import threading
 import time
 import warnings
 import zipfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
+from typing import cast
 
 import pytest
 
 import streamharness as sh
 import zipinspect
+from fixtures import streaming as streaming_plugin
 from perf.measure import MeasurementError, Reading
 from rangeserve import (
     ExtentStore,
@@ -32,6 +36,7 @@ from rangeserve import (
     payload_start,
 )
 from streamharness import (
+    Attempt,
     Budget,
     ChildFailed,
     CountedSink,
@@ -39,6 +44,7 @@ from streamharness import (
     FileSink,
     Plaintext,
     Route,
+    Run,
     StreamError,
     StreamTimeout,
     Validator,
@@ -941,3 +947,256 @@ def test_interrupted_join_kills_descendant_holding_stderr_and_normal_run_skips_k
         scratch=tmp_path,
     )
     assert killed == []
+
+
+# --- encrypt, decrypt, probe & pytest plugin --------------------------------
+
+
+def test_roundtrip_counts_and_validates(tmp_path: Path):
+    pt = Plaintext(N)
+    kept = tmp_path / "ct.tdf"
+    enc = sh.encrypt(
+        fake("encrypt"),
+        pt,
+        route=Route("fifo", "fifo"),
+        scratch=tmp_path,
+        downstream=FileSink(kept),
+    )
+    ev = enc.result
+    assert enc.bytes_in == N
+    assert enc.bytes_out == ev.byte_count == kept.stat().st_size
+    assert enc.downstream_result == kept
+    assert ev.manifest.segment_count == 50
+    assert ev.payload_length == N + 50 * 28
+
+    dec = sh.decrypt(
+        fake("decrypt"), kept, pt, N, route=Route("fifo", "fifo"), scratch=tmp_path
+    )
+    assert dec.result == dec.bytes_out == N
+    assert [p.name for p in tmp_path.iterdir()] == ["ct.tdf"]
+
+
+def test_encrypt_returns_sparse_downstream_store(tmp_path: Path):
+    pt = Plaintext(2_000_000)
+    reference = tmp_path / "reference.tdf"
+    sh.encrypt(
+        fake("encrypt"),
+        pt,
+        route=Route("fifo", "fifo"),
+        scratch=tmp_path,
+        downstream=FileSink(reference),
+    )
+    start = payload_start(reference)
+    store_dir = tmp_path / "store"
+    store_dir.mkdir()
+    sparse = SparseSink(
+        store_dir,
+        [(0, start)],
+        tail_ceiling=1 << 20,
+        payload_start=start,
+        plaintext_length=pt.length,
+        segment_size=1000,
+    )
+
+    enc = sh.encrypt(
+        fake("encrypt"),
+        pt,
+        route=Route("fifo", "fifo"),
+        scratch=tmp_path,
+        downstream=sparse,
+        tail_ceiling=0,
+    )
+    store = enc.downstream_result
+    assert isinstance(store, ExtentStore)
+    assert store.length == enc.bytes_out
+    assert store.read(0, start) == reference.read_bytes()[:start]
+    store.close()
+    assert store._data.closed
+
+
+@pytest.mark.parametrize("stage", ["factory", "enter", "exit"])
+def test_encrypt_aborts_downstream_when_mount_fails(tmp_path: Path, stage: str):
+    output = tmp_path / "partial.tdf"
+    downstream = FileSink(output)
+    downstream.write(b"partial")
+
+    @contextmanager
+    def broken_context() -> Iterator[Path]:
+        if stage == "enter":
+            raise RuntimeError("mount entry failed")
+        mounted = tmp_path / "mounted"
+        mounted.write_bytes(Plaintext(N)(0, N))
+        yield mounted
+        raise RuntimeError("mount exit failed")
+
+    def mount(_source: sh.Source):
+        if stage == "factory":
+            raise RuntimeError("mount factory failed")
+        return broken_context()
+
+    with pytest.raises(RuntimeError, match="mount (factory|entry|exit) failed"):
+        sh.encrypt(
+            fake("encrypt"),
+            Plaintext(N),
+            route=Route("file", "fifo"),
+            scratch=tmp_path,
+            downstream=downstream,
+            mount=mount,
+        )
+    assert downstream._f.closed
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("op", ["encrypt", "decrypt"])
+def test_wrong_byte_count_fails(tmp_path: Path, op: str):
+    pt = Plaintext(N)
+    kept = tmp_path / "ct.tdf"
+    if op == "decrypt":
+        sh.encrypt(
+            fake("encrypt"),
+            pt,
+            route=Route("fifo", "fifo"),
+            scratch=tmp_path,
+            downstream=FileSink(kept),
+        )
+    with pytest.raises(StreamError):
+        if op == "encrypt":
+            sh.encrypt(
+                fake("encrypt", FAKE="short-write"),
+                pt,
+                route=Route("fifo", "fifo"),
+                scratch=tmp_path,
+                downstream=FileSink(kept),
+            )
+        else:
+            sh.decrypt(
+                fake("decrypt", FAKE="short-write"),
+                kept,
+                pt,
+                N,
+                route=Route("fifo", "fifo"),
+                scratch=tmp_path,
+            )
+    assert kept.exists() == (op == "decrypt")
+
+
+def test_probe_falls_back_and_says_why(tmp_path: Path):
+    p = sh.probe(
+        fake("encrypt", FAKE="regular-only"),
+        fake("decrypt", FAKE="spool-fifo"),
+        Plaintext(N),
+        scratch=tmp_path,
+    )
+    first_enc, first_dec = p.attempts[0], p.attempts[2]
+    assert first_enc.route == Route("fifo", "fifo")
+    assert first_enc.error and "not a regular file" in first_enc.error
+    assert p.encrypt.route == Route("file", "fifo") and p.encrypt.streams
+    assert first_dec.error is None and first_dec.spooled
+    assert p.decrypt.route == Route("file", "fifo") and p.decrypt.streams
+
+
+def test_probe_fails_a_route_that_corrupts_rather_than_refuses(tmp_path: Path):
+    with pytest.raises(StreamError, match="differs from the plaintext") as exc:
+        sh.probe(
+            fake("encrypt"),
+            fake("decrypt", FAKE="corrupt-fifo"),
+            Plaintext(N),
+            scratch=tmp_path,
+        )
+    assert not isinstance(exc.value, sh.REFUSALS)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_small_wrapper_tmp_files_do_not_count_as_spooled():
+    def run_with(bytes_in: int, peak_tmp: int) -> Attempt:
+        r = Run(
+            argv=("cli",),
+            result=None,
+            bytes_in=bytes_in,
+            bytes_out=bytes_in,
+            wall_s=0.1,
+            cpu_s=0.1,
+            peak_rss_bytes=1 << 20,
+            rss_floor_bytes=1 << 20,
+            peak_scratch_bytes=peak_tmp,
+            peak_tmp_bytes=peak_tmp,
+            stderr="",
+        )
+        return Attempt("encrypt", Route("fifo", "fifo"), r)
+
+    assert not run_with(4096, 3500).spooled
+    assert run_with(50_000, 30_000).spooled
+
+
+def test_stream_plugin_rejects_xdist_and_bad_env(monkeypatch: pytest.MonkeyPatch):
+    from types import SimpleNamespace
+
+    class FakeConfig:
+        def __init__(self, *, numprocesses: int | None = None, worker: bool = False):
+            self._opts = {"numprocesses": numprocesses}
+            if worker:
+                self.workerinput = {"workerid": "gw0"}
+
+        def getoption(self, name: str, default: object = None) -> object:
+            return self._opts.get(name, default)
+
+    stream_item = cast(pytest.Item, SimpleNamespace(fixturenames=["stream_probe"]))
+    core_item = cast(pytest.Item, SimpleNamespace(fixturenames=["encrypted_tdf"]))
+
+    streaming_plugin.pytest_collection_modifyitems(
+        cast(pytest.Config, FakeConfig(numprocesses=2)), [core_item]
+    )
+
+    with pytest.raises(pytest.UsageError, match="pytest-xdist"):
+        streaming_plugin.pytest_collection_modifyitems(
+            cast(pytest.Config, FakeConfig(numprocesses=2)), [stream_item]
+        )
+    with pytest.raises(pytest.UsageError, match="pytest-xdist"):
+        streaming_plugin.pytest_collection_modifyitems(
+            cast(pytest.Config, FakeConfig(worker=True)), [stream_item]
+        )
+
+    monkeypatch.setenv("XT_STREAM_MAX_RSS", "2GB")
+    with pytest.raises(pytest.UsageError, match="invalid streaming budget"):
+        streaming_plugin.pytest_configure(cast(pytest.Config, FakeConfig()))
+
+
+def test_stream_probe_summarizes_and_caches_unhashable_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import tdfs
+
+    summaries: list[str] = []
+    step_summaries: list[str] = []
+    monkeypatch.setattr(streaming_plugin, "PROBE_BYTES", N)
+    monkeypatch.setattr(streaming_plugin, "_summaries", summaries)
+    monkeypatch.setattr(
+        streaming_plugin.report, "append_step_summary", step_summaries.append
+    )
+    monkeypatch.setattr(
+        streaming_plugin,
+        "encrypt_command",
+        lambda _sdk: fake("encrypt", FAKE="regular-only"),
+    )
+    monkeypatch.setattr(
+        streaming_plugin,
+        "decrypt_command",
+        lambda _sdk: fake("decrypt", FAKE="spool-fifo"),
+    )
+
+    cli = tmp_path / "sdk" / "go" / "dist" / "main" / "cli.sh"
+    cli.parent.mkdir(parents=True)
+    cli.write_text("#!/bin/sh\n")
+    monkeypatch.chdir(tmp_path)
+
+    get_probe = streaming_plugin.make_stream_probe(tmp_path)
+    sdk = tdfs.SDK("go", "main")
+    first = get_probe(sdk)
+    second = get_probe(sdk)
+
+    assert first is second
+    assert len(summaries) == len(step_summaries) == 1
+    assert "| encrypt (chosen) | file | fifo | **streams** |" in summaries[0]
+    assert "| decrypt (chosen) | file | fifo | **streams** |" in summaries[0]
+    assert "payload_start" in summaries[0]
+    assert not (tmp_path / "stream" / "go-main" / "probe").exists()
