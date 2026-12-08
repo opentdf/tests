@@ -361,6 +361,17 @@ class TestFailureHandling:
         )
         assert s.exit_code == 0
 
+    def test_reading_exit_code_rejects_unknown_and_stopped_statuses(self):
+        def reading(status: int) -> measure.Reading:
+            return measure.Reading(status, 0, 0, 0, 0, 0, 0, 0)
+
+        with pytest.raises(
+            MeasurementError, match="could not determine the exit status"
+        ):
+            reading(-1).exit_code(["cli"])
+        with pytest.raises(MeasurementError, match="invalid wait status"):
+            reading(0x7F).exit_code(["cli"])
+
 
 class TestMetricAccess:
     def test_metric_lookup_matches_fields(self):
