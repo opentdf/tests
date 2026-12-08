@@ -15,6 +15,7 @@ fixture system.
 | `conftest.py` | `pytest_addoption` + the encrypt/decrypt SDK parametrization. Defines `--sdks`, `--sdks-encrypt`, `--sdks-decrypt`, `--containers`, `--no-audit-logs`. |
 | `fixtures/` | Module-scoped pytest fixtures: `attributes.py`, `keys.py`, `audit.py`, `assertions.py`, `kas.py`, `encryption.py`, `obligations.py`. |
 | `tdfs.py` | SDK abstraction layer — wraps the `cli.sh` shims under `sdk/<lang>/dist/<version>/`. |
+| `streamharness.py` | Bounded streaming I/O for large runs (DSPX-5108): position-derivable plaintext generator, FIFO adapters, counted TDF sink, per-SDK route probe. Live controls in `test_streaming.py` (`harness` at 5 MiB, `zip64` at `--sizes medium`). |
 | `perf/` | Paired A/B performance regression benchmarks (opt-in via `--bench`). **Read `perf/README.md` before changing anything in here** — the design decisions fail silently when undone. |
 | `sdk/{go,java,js}/dist/<version>/` | SDK CLI builds. Installed by `otdf-sdk-mgr install` (see `../otdf-sdk-mgr/AGENTS.md`). |
 | `test.env` | Default endpoint and client-credential env vars. Source with `set -a && source test.env && set +a`. |
@@ -60,6 +61,7 @@ Beyond the repo-wide ones in `../AGENTS.md`:
 |----------|---------|
 | `XT_TMP_DIR` | Root for generated fixtures and ciphertexts (default `tmp/`). Point at a large volume for `medium`/`large` runs. |
 | `XT_FORCE_SUPPORTS` | Comma-separated features to treat as supported, bypassing the `cli.sh supports` gate. For evaluating a fix before it releases — see `../AGENTS.md`. Unknown names raise, as do platform-only ones (`PLATFORM_ONLY_FEATURES` in `tdfs.py`). |
+| `XT_STREAM_MAX_RSS`, `XT_STREAM_MAX_SCRATCH` | Per-invocation memory and scratch caps (`2GiB` style suffixes) for `streamharness` controls; both are recorded either way, and set to fail over a limit. Timeouts scale automatically with payload size alongside a 120s I/O stall watchdog. |
 | `XT_FORCE_PLATFORM_SUPPORTS` | Comma-separated platform features to treat as supported. Independent of SDK overrides; does not enable service configuration. Unknown names raise. |
 
 ## Authoring a New Test
