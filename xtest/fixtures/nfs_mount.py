@@ -19,7 +19,7 @@ import rangeserve
 class Mounter(Protocol):
     def __call__(
         self, source: rangeserve.Source, name: str = ...
-    ) -> tuple[Path, list[rangeserve.Request]]: ...
+    ) -> tuple[Path, rangeserve.RequestLog]: ...
 
 
 def nfs_root(tmp_dir: Path) -> Path:
@@ -53,7 +53,7 @@ def nfs_mount(nfsserve_binary: Path, tmp_dir: Path) -> Iterator[Mounter]:
 
         def mount(
             source: rangeserve.Source, name: str = "payload.tdf"
-        ) -> tuple[Path, list[rangeserve.Request]]:
+        ) -> tuple[Path, rangeserve.RequestLog]:
             url, log = stack.enter_context(rangeserve.serve(source, name))
             m = nfsmount.mounted(url, nfs_root(tmp_dir), nfsserve_binary)
             return stack.enter_context(m).file, log

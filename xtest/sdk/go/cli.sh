@@ -213,6 +213,12 @@ if [ "$1" == "supports" ]; then
       echo "zip64-at-2gib unsupported: see DSPX-4590"
       exit 1
       ;;
+    encrypt_over_64gb)
+      # opentdf/platform#3945 dropped the 2**36 (64 GiB) plaintext cap in sdk v0.33.0.
+      set -o pipefail
+      "${cmd[@]}" --version --json | jq -re .sdk_version | awk -F. '{ if ($1 > 0 || ($1 == 0 && $2 >= 33)) exit 0; else exit 1; }'
+      exit $?
+      ;;
     zip64-offset-bounds)
       # Refuse a ZIP64 locator or central-directory offset that no file
       # position can hold before seeking to it. opentdf/platform#4043 added

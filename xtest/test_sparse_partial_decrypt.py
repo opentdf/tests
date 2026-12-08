@@ -284,6 +284,8 @@ def test_sparse_partial_decrypt(
         budget=sh.Budget(timeout_s=600),
     )
 
+    # The CLI can exit before the last GET is logged.
+    log.settle()
     # Every READ counts, including those of dropped bytes: 410s, read as filler.
     reads = [
         (r.start, r.end, r.status)

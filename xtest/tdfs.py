@@ -175,7 +175,8 @@ feature_type = Literal[
     "ecwrap",
     # Encrypt more than 64 GB (64e9 bytes) of plaintext. web-sdk refuses past
     # GLOBAL_BYTE_LIMIT, 64e9 (WS-9363); java-sdk refused past 2**36 until
-    # java-sdk#393 (0.19.0). Answered in SDK._uncached_supports.
+    # java-sdk#393 (0.19.0); go sdk refused past 2**36 until platform#3945
+    # (sdk v0.33.0, checked in go/cli.sh).
     "encrypt_over_64gb",
     # DSPX-4703: does this build refuse a manifest whose ``rootSignature.alg``
     # has been downgraded to GMAC? Force-only -- every shim answers no, because
@@ -1090,8 +1091,6 @@ class SDK:
                 release = self.semver()
                 return release is None or release > (0, 19, 1)
             case ("zip64-offset-bounds", "js"):
-                return True
-            case ("encrypt_over_64gb", "go"):
                 return True
             case ("encrypt_over_64gb", "java"):
                 release = self.semver()
