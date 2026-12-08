@@ -36,7 +36,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from pathlib import Path
 from typing import IO, Any, Literal, Protocol
@@ -627,6 +627,8 @@ class Run[T]:
     #: The CLI's ``TMPDIR``. Near ``bytes_in`` means it spooled its input.
     peak_tmp_bytes: int
     stderr: str
+    #: Result of a downstream consumer wrapped by encrypt's CountedSink.
+    downstream_result: object = None
 
 
 class _Pump:
@@ -1172,29 +1174,52 @@ def encrypt(
 
     A ``file`` input uses ``mount(plaintext)`` when given, else a materialised
     copy in scratch. Pass ``downstream`` to keep the ciphertext -- a
-    :class:`FileSink`, or a :class:`rangeserve.SparseSink`.
+    :class:`FileSink`, or a :class:`rangeserve.SparseSink`. Its close result
+    is available as ``run.downstream_result``; callers of a SparseSink must
+    close the returned ExtentStore.
     """
     sink = CountedSink(
         tail_ceiling=tail_ceiling,
         downstream=downstream,
         plaintext_length=plaintext.length,
     )
-    with ExitStack() as stack:
-        src: Source | Path = (
-            stack.enter_context(mount(plaintext))
-            if route.src == "file" and mount is not None
-            else plaintext
-        )
-        return run(
-            command,
-            src=src,
-            dst=sink,
-            route=route,
-            scratch=scratch,
-            budget=budget if budget is not None else Budget.for_size(plaintext.length),
-            src_name="plaintext",
-            dst_name="output.tdf",
-        )
+    run_started = run_completed = False
+    try:
+        with ExitStack() as stack:
+            src: Source | Path = (
+                stack.enter_context(mount(plaintext))
+                if route.src == "file" and mount is not None
+                else plaintext
+            )
+            run_started = True
+            result = run(
+                command,
+                src=src,
+                dst=sink,
+                route=route,
+                scratch=scratch,
+                budget=budget
+                if budget is not None
+                else Budget.for_size(plaintext.length),
+                src_name="plaintext",
+                dst_name="output.tdf",
+            )
+            run_completed = True
+    except BaseException as e:
+        # run() aborts its consumer on failure. Mount setup and teardown happen
+        # outside run(), so their failures need cleanup here.
+        if not run_started or run_completed:
+            try:
+                store = sink.downstream_result
+                if isinstance(store, ExtentStore):
+                    store.close()
+                    store.data_path.unlink(missing_ok=True)
+                else:
+                    _abort(sink)
+            except Exception as abort_err:
+                e.add_note(f"consumer abort also failed: {abort_err!r}")
+        raise
+    return replace(result, downstream_result=sink.downstream_result)
 
 
 def decrypt(

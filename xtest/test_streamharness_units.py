@@ -17,6 +17,8 @@ import threading
 import time
 import warnings
 import zipfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import cast
 
@@ -963,6 +965,7 @@ def test_roundtrip_counts_and_validates(tmp_path: Path):
     ev = enc.result
     assert enc.bytes_in == N
     assert enc.bytes_out == ev.byte_count == kept.stat().st_size
+    assert enc.downstream_result == kept
     assert ev.manifest.segment_count == 50
     assert ev.payload_length == N + 50 * 28
 
@@ -971,6 +974,77 @@ def test_roundtrip_counts_and_validates(tmp_path: Path):
     )
     assert dec.result == dec.bytes_out == N
     assert [p.name for p in tmp_path.iterdir()] == ["ct.tdf"]
+
+
+def test_encrypt_returns_sparse_downstream_store(tmp_path: Path):
+    pt = Plaintext(2_000_000)
+    reference = tmp_path / "reference.tdf"
+    sh.encrypt(
+        fake("encrypt"),
+        pt,
+        route=Route("fifo", "fifo"),
+        scratch=tmp_path,
+        downstream=FileSink(reference),
+    )
+    start = payload_start(reference)
+    store_dir = tmp_path / "store"
+    store_dir.mkdir()
+    sparse = SparseSink(
+        store_dir,
+        [(0, start)],
+        tail_ceiling=1 << 20,
+        payload_start=start,
+        plaintext_length=pt.length,
+        segment_size=1000,
+    )
+
+    enc = sh.encrypt(
+        fake("encrypt"),
+        pt,
+        route=Route("fifo", "fifo"),
+        scratch=tmp_path,
+        downstream=sparse,
+        tail_ceiling=0,
+    )
+    store = enc.downstream_result
+    assert isinstance(store, ExtentStore)
+    assert store.length == enc.bytes_out
+    assert store.read(0, start) == reference.read_bytes()[:start]
+    store.close()
+    assert store._data.closed
+
+
+@pytest.mark.parametrize("stage", ["factory", "enter", "exit"])
+def test_encrypt_aborts_downstream_when_mount_fails(tmp_path: Path, stage: str):
+    output = tmp_path / "partial.tdf"
+    downstream = FileSink(output)
+    downstream.write(b"partial")
+
+    @contextmanager
+    def broken_context() -> Iterator[Path]:
+        if stage == "enter":
+            raise RuntimeError("mount entry failed")
+        mounted = tmp_path / "mounted"
+        mounted.write_bytes(Plaintext(N)(0, N))
+        yield mounted
+        raise RuntimeError("mount exit failed")
+
+    def mount(_source: sh.Source):
+        if stage == "factory":
+            raise RuntimeError("mount factory failed")
+        return broken_context()
+
+    with pytest.raises(RuntimeError, match="mount (factory|entry|exit) failed"):
+        sh.encrypt(
+            fake("encrypt"),
+            Plaintext(N),
+            route=Route("file", "fifo"),
+            scratch=tmp_path,
+            downstream=downstream,
+            mount=mount,
+        )
+    assert downstream._f.closed
+    assert not output.exists()
 
 
 @pytest.mark.parametrize("op", ["encrypt", "decrypt"])
