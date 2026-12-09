@@ -11,6 +11,28 @@ import pytest
 
 import tdfs
 
+_MAX_CT_FILENAME_LEN = 140
+_MAX_RT_FILENAME_LEN = 180
+
+
+def _bounded_filename(stem: str, suffix: str, max_bytes: int) -> str:
+    """Return ``f'{stem}{suffix}'`` bounded to ``max_bytes`` UTF-8 bytes.
+
+    Leaves headroom for mutation suffixes and CLI atomic-write temp names
+    (e.g. ``.<name>.tmp-<16hex>``) to stay well below Linux's 255-byte
+    ``NAME_MAX`` when testing long branch refs.
+    """
+    full = f"{stem}{suffix}"
+    if len(full.encode("utf-8")) <= max_bytes:
+        return full
+    digest = hashlib.sha1(full.encode("utf-8")).hexdigest()[:12]
+    tail = f"-{digest}{suffix}"
+    budget = max_bytes - len(tail.encode("utf-8"))
+    if budget <= 0:
+        return f"{digest}{suffix}"
+    prefix = stem.encode("utf-8")[:budget].decode("utf-8", errors="ignore").rstrip("-")
+    return f"{prefix}{tail}" if prefix else f"{digest}{suffix}"
+
 
 class EncryptFactory:
     """Memoized TDF encryption factory bound to the current test.
@@ -56,9 +78,10 @@ class EncryptFactory:
         if cached is not None:
             return cached
         digest = hashlib.sha1(repr(key).encode()).hexdigest()[:8]
-        ct_file = (
-            self._tmp_dir
-            / f"ct-{self._label}-{self._pt_file.stem}-{encrypt_sdk}-{container}-{digest}.tdf"
+        ct_file = self._tmp_dir / _bounded_filename(
+            f"ct-{self._label}-{self._pt_file.stem}-{encrypt_sdk}-{container}-{digest}",
+            ".tdf",
+            _MAX_CT_FILENAME_LEN,
         )
         encrypt_sdk.encrypt(
             self._pt_file,
@@ -81,7 +104,11 @@ class EncryptFactory:
         """
         variant_part = f"-{variant}" if variant else ""
         return ct_file.with_name(
-            f"{ct_file.stem}-{decrypt_sdk}-{self._label}{variant_part}.untdf"
+            _bounded_filename(
+                f"{ct_file.stem}-{decrypt_sdk}-{self._label}{variant_part}",
+                ".untdf",
+                _MAX_RT_FILENAME_LEN,
+            )
         )
 
 
