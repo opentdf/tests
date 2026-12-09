@@ -316,7 +316,7 @@ jobs:
               out.write(f"budget-seconds={budget:g}\n")
               out.write(f"timeout-minutes={timeout}\n")
           PY
-      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - id: version-info
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 #v9.0.0
         # github-script authenticates its own `github` client, but the token
@@ -540,25 +540,25 @@ jobs:
           dpop-challenge-enabled: ${{ inputs.dpop-challenge || false }}
 
       - name: Install uv
-        uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           # Pinned so a new CPython release can't land before its wheels do.
           python-version: "3.15"
-      - uses: bufbuild/buf-action@85aebf73123b5c15fd5528aaecbf9129cddf7fa7 # v1.6.0
+      - uses: bufbuild/buf-action@37ac33d8960807670a6e9719080e885197b09cc6 # v1.7.0
         with:
           setup_only: true
           token: ${{ secrets.BUF_TOKEN }}
           version: "1.56.0"
 
       - name: Set up JDK
-        uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
         with:
           java-version: "11"
           distribution: "temurin"
           server-id: github
 
       - name: Set up Node 22
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: "22.x"
 
@@ -979,7 +979,7 @@ jobs:
           echo "platform_tag=${PLATFORM_TAG//\//-}" >> "$GITHUB_OUTPUT"
 
       - name: Upload artifact
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: upload-artifact
         if: success() || failure()
         with:
@@ -992,7 +992,7 @@ jobs:
             otdftests/xtest/test-results/**/*.json
 
       - name: Upload audit logs on failure
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
           name: audit-logs-${{ steps.artifact-name.outputs.sdk_version }}-${{ steps.artifact-name.outputs.platform_tag }}
@@ -1000,7 +1000,7 @@ jobs:
           if-no-files-found: ignore
 
       - name: Upload server logs on failure
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
           name: server-logs-${{ steps.artifact-name.outputs.sdk_version }}-${{ steps.artifact-name.outputs.platform_tag }}
@@ -1077,11 +1077,11 @@ jobs:
           pqc-enabled: true
 
       - name: Install uv
-        uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           # Pinned so a new CPython release can't land before its wheels do.
           python-version: "3.15"
-      - uses: bufbuild/buf-action@85aebf73123b5c15fd5528aaecbf9129cddf7fa7 # v1.6.0
+      - uses: bufbuild/buf-action@37ac33d8960807670a6e9719080e885197b09cc6 # v1.7.0
         if: matrix.sdk == 'java'
         with:
           setup_only: true
@@ -1090,7 +1090,7 @@ jobs:
 
       - name: Set up JDK
         if: matrix.sdk == 'java'
-        uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
         with:
           java-version: "11"
           distribution: "temurin"
@@ -1098,7 +1098,7 @@ jobs:
 
       - name: Set up Node 22
         if: matrix.sdk == 'js'
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: "22.x"
 
@@ -1275,7 +1275,7 @@ jobs:
       # surprising result offline beats re-running a 30-minute job to look at
       # the same numbers again.
       - name: Upload benchmark results
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: success() || failure()
         with:
           name: ${{ job.status == 'success' && '✅' || '❌' }} bench-${{ matrix.sdk }}
@@ -1285,7 +1285,7 @@ jobs:
           if-no-files-found: warn
 
       - name: Upload server logs on failure
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
           name: bench-server-logs-${{ matrix.sdk }}
@@ -1395,11 +1395,11 @@ jobs:
           pqc-enabled: true
 
       - name: Install uv
-        uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           # Pinned so a new CPython release can't land before its wheels do.
           python-version: "3.15"
-      - uses: bufbuild/buf-action@85aebf73123b5c15fd5528aaecbf9129cddf7fa7 # v1.6.0
+      - uses: bufbuild/buf-action@37ac33d8960807670a6e9719080e885197b09cc6 # v1.7.0
         with:
           setup_only: true
           token: ${{ secrets.BUF_TOKEN }}
@@ -1408,14 +1408,14 @@ jobs:
       # All three toolchains unconditionally: every runner decrypts with every
       # SDK, so every runner builds all three.
       - name: Set up JDK
-        uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
         with:
           java-version: "11"
           distribution: "temurin"
           server-id: github
 
       - name: Set up Node 22
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: "22.x"
 
@@ -1660,7 +1660,7 @@ jobs:
           PY
 
       - name: Upload ZIP64 results
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: success() || failure()
         with:
           name: ${{ job.status == 'success' && '✅' || '❌' }} zip64-${{ matrix.sdk }}
@@ -1670,7 +1670,7 @@ jobs:
           if-no-files-found: warn
 
       - name: Upload server logs on failure
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
           name: zip64-server-logs-${{ matrix.sdk }}

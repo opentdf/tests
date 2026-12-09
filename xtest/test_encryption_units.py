@@ -53,3 +53,42 @@ def test_cache_still_shares_identical_plaintext_and_parameters(tmp_path: Path):
 
     assert first == second
     assert sdk_impl.inputs == [plaintext]
+
+
+def test_long_branch_refs_stay_bounded_and_distinct(tmp_path: Path):
+    class NamedSDK(RecordingSDK):
+        def __init__(self, label: str) -> None:
+            super().__init__()
+            self._sdk_label = label
+
+        def __str__(self) -> str:
+            return self._sdk_label
+
+    plaintext = tmp_path / "test-plain-chunky.txt"
+    plaintext.write_bytes(b"payload")
+    cache: dict[tuple, Path] = {}
+    branch = "DSPX-5816-pqc-session-encryption-mechanism-defaults"
+    enc_sdk = cast(tdfs.SDK, NamedSDK(f"java@{branch}"))
+    dec_go = cast(tdfs.SDK, NamedSDK(f"go@{branch}"))
+    dec_js = cast(tdfs.SDK, NamedSDK(f"js@{branch}"))
+    factory = EncryptFactory(
+        "test_root_signature_control_rewrite_roundtrips", plaintext, tmp_path, cache
+    )
+
+    ct_file = factory(enc_sdk)
+    mutated = ct_file.with_name(
+        f"{ct_file.stem}-identity_payload-identity_manifest.tdf"
+    )
+    rt_go = factory.rt_file(mutated, dec_go, variant="identity")
+    rt_js = factory.rt_file(mutated, dec_js, variant="identity")
+    rt_go_alt = factory.rt_file(mutated, dec_go, variant="untouched")
+
+    assert ct_file.suffix == ".tdf"
+    assert len(ct_file.name.encode("utf-8")) <= 140
+    assert len(mutated.name.encode("utf-8")) <= 200
+    for rt in (rt_go, rt_js, rt_go_alt):
+        assert rt.suffix == ".untdf"
+        assert len(rt.name.encode("utf-8")) <= 180
+        # Headroom for otdfctl's .<name>.tmp-<16hex> atomic temp file
+        assert len(f".{rt.name}.tmp-0123456789abcdef".encode()) < 255
+    assert len({rt_go, rt_js, rt_go_alt}) == 3
