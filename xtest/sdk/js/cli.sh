@@ -20,7 +20,8 @@
 #  XT_WITH_PLAINTEXT_RANGE [string] - <offset>:<length> plaintext bytes to decrypt; empty length means to the end
 #  XT_WITH_DPOP [string] - Enable DPoP token binding; value selects algorithm (e.g. ES256)
 #  XT_WITH_DPOP_KEY [string] - Path to PEM-encoded PKCS8 private key for DPoP signing
-#  XT_WITH_SESSION_KEY_ALGORITHM [string] - Rewrap session key algorithm for decryption (e.g. mlkem:768)
+#  XT_WITH_SESSION_ENCRYPTION_MECHANISM [string] - Rewrap session encryption mechanism for decryption (e.g. mlkem:1024, rsa:4096)
+#  XT_WITH_SESSION_KEY_ALGORITHM [string] - Deprecated alias for XT_WITH_SESSION_ENCRYPTION_MECHANISM
 #  CLIENTID [string] - Override OIDC client ID (default: opentdf)
 #  CLIENTSECRET [string] - Override OIDC client secret (default: secret)
 #  XT_CLI_LOG [string] - File to append diagnostics to, such as the SDK command line (default: stderr)
@@ -163,15 +164,14 @@ if [[ "$1" == "supports" ]]; then
       "$CLI" --version | jq -re '.["@opentdf/sdk"]' | awk -F. '{ if ($1 > 0 || ($1 == 0 && $2 >= 20)) exit 0; else exit 1; }'
       exit $?
       ;;
-    session-key-mlkem)
-      # --rewrapKeyType has long accepted "mlkem:768" as a choice (it shares
-      # PUBLIC_KEY_ALGORITHMS with --encapKeyType, used for KAS-managed-key
-      # mechanisms), so grepping --help for it would false-positive on builds
-      # that predate decryptStreamFrom() actually forwarding the requested
-      # algorithm to unwrapKey(). Use the explicit supportedFeatures list from
-      # --version instead, which is hardcoded and scoped to this capability.
+    session-key-mlkem | session-encryption-mechanism-default-mlkem | session-key-rsa4096)
+      # --session-encryption-mechanism / --rewrapKeyType share
+      # PUBLIC_KEY_ALGORITHMS with --encapKeyType (used for KAS-managed-key
+      # mechanisms), so grepping --help would false-positive on builds that
+      # predate the SDK actually implementing the capability. Use the explicit
+      # supportedFeatures list from --version instead.
       set -o pipefail
-      "$CLI" --version | jq -e '.supportedFeatures | index("session-key-mlkem")' >/dev/null
+      "$CLI" --version | jq -e --arg f "$2" '.supportedFeatures | index($f)' >/dev/null
       exit $?
       ;;
     mechanism-xwing)
@@ -353,8 +353,17 @@ elif [[ "$1" == "decrypt" ]]; then
   if [[ "$XT_WITH_VERIFY_ASSERTIONS" == 'false' ]]; then
     args+=(--noVerifyAssertions)
   fi
-  if [[ -n "$XT_WITH_SESSION_KEY_ALGORITHM" ]]; then
-    args+=(--rewrapKeyType "$XT_WITH_SESSION_KEY_ALGORITHM")
+  if [[ -n "$XT_WITH_SESSION_ENCRYPTION_MECHANISM" && -n "$XT_WITH_SESSION_KEY_ALGORITHM" && "$XT_WITH_SESSION_ENCRYPTION_MECHANISM" != "$XT_WITH_SESSION_KEY_ALGORITHM" ]]; then
+    echo "Conflicting XT_WITH_SESSION_ENCRYPTION_MECHANISM [$XT_WITH_SESSION_ENCRYPTION_MECHANISM] and XT_WITH_SESSION_KEY_ALGORITHM [$XT_WITH_SESSION_KEY_ALGORITHM]" >&2
+    exit 1
+  fi
+  session_encryption_mechanism="${XT_WITH_SESSION_ENCRYPTION_MECHANISM:-$XT_WITH_SESSION_KEY_ALGORITHM}"
+  if [[ -n "$session_encryption_mechanism" ]]; then
+    if grep -q -- '--session-encryption-mechanism' < <("$CLI" decrypt --help 2>/dev/null); then
+      args+=(--session-encryption-mechanism "$session_encryption_mechanism")
+    else
+      args+=(--rewrapKeyType "$session_encryption_mechanism")
+    fi
   fi
   if [[ -n "$XT_WITH_KAS_ALLOW_LIST" ]]; then
     args+=(--allowList "$XT_WITH_KAS_ALLOW_LIST")
