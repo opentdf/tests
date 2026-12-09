@@ -450,3 +450,116 @@ class TestEncryptedSegmentSizes:
     def test_uses_the_per_segment_override(self, tmp_path: Path):
         ct_file = _manifest_zip(tmp_path, "full.tdf", elides=False)
         assert tdfs.encrypted_segment_sizes(tdfs.manifest(ct_file)) == [1028, 1028]
+
+
+class TestKm3MlkemDisabledProbe:
+    """Offline tests for test_pqc._km3_mlkem_disabled_reason."""
+
+    def test_skips_when_km3_unreachable(self, monkeypatch: pytest.MonkeyPatch):
+        import test_pqc
+
+        monkeypatch.setattr(test_pqc, "_kas_healthz_ok", lambda _url: False)
+        reason = test_pqc._km3_mlkem_disabled_reason("http://localhost:8787")
+        assert reason is not None
+        assert "not reachable" in reason
+
+    def test_confirmed_disabled_from_kas_config_log(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        import test_pqc
+
+        log = tmp_path / "kas-km3.log"
+        log.write_text(
+            json.dumps(
+                {
+                    "msg": "kas config loaded",
+                    "config": {
+                        "preview": {
+                            "ec_tdf_enabled": True,
+                            "hybrid_tdf_enabled": False,
+                            "mlkem_tdf_enabled": False,
+                        }
+                    },
+                }
+            )
+            + "\n"
+            + json.dumps(
+                {
+                    "msg": "kas trust mechanisms initialized",
+                    "mechanisms": ["rsa:2048", "ec:secp256r1"],
+                }
+            )
+            + "\n"
+        )
+        monkeypatch.setattr(test_pqc, "_kas_healthz_ok", lambda _url: True)
+        monkeypatch.setenv("KAS_KM3_LOG_FILE", str(log))
+        assert test_pqc._km3_mlkem_disabled_reason("http://localhost:8787") is None
+
+    @pytest.mark.parametrize(
+        "preview",
+        [
+            {"mlkem_tdf_enabled": True, "hybrid_tdf_enabled": False},
+            {"mlkem_tdf_enabled": False, "hybrid_tdf_enabled": True},
+        ],
+    )
+    def test_skips_when_kas_config_enables_pqc(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, preview: dict[str, bool]
+    ):
+        import test_pqc
+
+        log = tmp_path / "kas-km3.log"
+        log.write_text(
+            json.dumps({"msg": "kas config loaded", "config": {"preview": preview}})
+            + "\n"
+        )
+        monkeypatch.setattr(test_pqc, "_kas_healthz_ok", lambda _url: True)
+        monkeypatch.setenv("KAS_KM3_LOG_FILE", str(log))
+        reason = test_pqc._km3_mlkem_disabled_reason("http://localhost:8787")
+        assert reason is not None
+        assert "enabled" in reason
+
+    def test_http_fallback_skips_when_pqc_public_key_advertised(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        import test_pqc
+
+        monkeypatch.setattr(test_pqc, "_kas_healthz_ok", lambda _url: True)
+        monkeypatch.setattr(test_pqc, "_km3_log_path", lambda: None)
+        monkeypatch.setattr(
+            test_pqc,
+            "_kas_supports_algorithm_at",
+            lambda _url, alg: alg == "hpqt:xwing",
+        )
+        reason = test_pqc._km3_mlkem_disabled_reason("http://localhost:8787")
+        assert reason is not None
+        assert "hpqt:xwing" in reason
+
+    def test_http_fallback_skips_when_config_log_unavailable(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        import test_pqc
+
+        monkeypatch.setattr(test_pqc, "_kas_healthz_ok", lambda _url: True)
+        monkeypatch.setattr(test_pqc, "_km3_log_path", lambda: None)
+        monkeypatch.setattr(
+            test_pqc, "_kas_supports_algorithm_at", lambda _url, _a: False
+        )
+        reason = test_pqc._km3_mlkem_disabled_reason("http://localhost:8787")
+        assert reason is not None
+        assert "kas config log unavailable" in reason
+
+    def test_skips_when_log_lacks_kas_config_entry(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        import test_pqc
+
+        log = tmp_path / "kas-km3.log"
+        log.write_text(json.dumps({"msg": "server started"}) + "\n")
+        monkeypatch.setattr(test_pqc, "_kas_healthz_ok", lambda _url: True)
+        monkeypatch.setenv("KAS_KM3_LOG_FILE", str(log))
+        monkeypatch.setattr(
+            test_pqc, "_kas_supports_algorithm_at", lambda _url, _a: False
+        )
+        reason = test_pqc._km3_mlkem_disabled_reason("http://localhost:8787")
+        assert reason is not None
+        assert "kas config log unavailable" in reason
