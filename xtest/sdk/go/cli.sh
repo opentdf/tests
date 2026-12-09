@@ -175,7 +175,15 @@ if [ "$1" == "supports" ]; then
       "${cmd[@]}" help decrypt | grep -iE 'mlkem:768|mlkem:1024'
       exit $?
       ;;
-    dpop | dpop_nonce_challenge | partial_decrypt | http_range_source)
+    partial_decrypt)
+      # Probe the CLI flags directly (opentdf/platform#4362) rather than
+      # sdk.SupportedFeatures(), which lives in the sdk module and lags
+      # otdfctl's own flags. Matches js/cli.sh.
+      set -o pipefail
+      "${cmd[@]}" help decrypt | grep -- '--offset'
+      exit $?
+      ;;
+    dpop | dpop_nonce_challenge | http_range_source)
       set -o pipefail
       "${cmd[@]}" --version --json | jq -e --arg f "$2" '.supported_features |
  index($f)'
@@ -204,6 +212,12 @@ if [ "$1" == "supports" ]; then
       # typo'd feature name in tdfs.py cannot pass for a known-missing one.
       echo "zip64-at-2gib unsupported: see DSPX-4590"
       exit 1
+      ;;
+    encrypt_over_64gb)
+      # opentdf/platform#3945 dropped the 2**36 (64 GiB) plaintext cap in sdk v0.33.0.
+      set -o pipefail
+      "${cmd[@]}" --version --json | jq -re .sdk_version | awk -F. '{ if ($1 > 0 || ($1 == 0 && $2 >= 33)) exit 0; else exit 1; }'
+      exit $?
       ;;
     zip64-offset-bounds)
       # Refuse a ZIP64 locator or central-directory offset that no file
