@@ -1,7 +1,11 @@
-"""Tests for hybrid post-quantum/traditional KEM.
+"""Tests for post-quantum KEM key wrapping and rewrap session encryption.
 
-These tests verify that TDF encryption and decryption work correctly when
-X-Wing and NIST approved hybrid managed keys are assigned to attributes via the policy service.
+These tests verify:
+- Hybrid PQ/T (X-Wing, NIST secp+ML-KEM) and pure ML-KEM managed key wrapping.
+- Explicit rewrap session encryption mechanisms (rsa:2048, rsa:4096, ec:secp256r1,
+  mlkem:768, mlkem:1024) via KAS rewrap audit logs.
+- Default mlkem:1024 session encryption across classical, ML-KEM, and mixed-KAO
+  split-key TDFs.
 """
 
 import base64
@@ -11,21 +15,25 @@ from pathlib import Path
 import pytest
 
 import tdfs
-from abac import Attribute, KasKey
+from abac import Attribute, KasKey, Namespace, SubjectConditionSet
 from audit_logs import AuditLogAsserter
 from fixtures.encryption import EncryptFactory
+from fixtures.keys import _create_keyed_attribute
+from otdfctl import OpentdfCommandLineTool
 from tdfs import KeyAccessObject
 
 pytestmark = pytest.mark.multikas
 
-# Rewrap session-key algorithms, as passed to SDK.decrypt(session_key_algorithm=...)
-# / the CLI wrappers, mapped to the features that must be present to try them.
-# Every case also needs the platform's "audit-session-key-type". RSA is every SDK's
-# default and needs nothing more. EC uses "ecwrap" as a version proxy: its SDK
-# probes check the encrypt-side flag and the corrected HKDF salt, not the
-# decrypt-side session-key flag itself.
+# Rewrap session encryption mechanisms, as passed to
+# SDK.decrypt(session_encryption_mechanism=...) / the CLI wrappers, mapped to
+# the features that must be present to try them. Every case also needs the
+# platform's "audit-session-key-type". RSA-2048 is supported by every SDK and
+# needs nothing more. EC uses "ecwrap" as a version proxy: its SDK probes check
+# the encrypt-side flag and the corrected HKDF salt, not the decrypt-side
+# session-key flag itself.
 SESSION_KEY_FEATURES: dict[str, tuple[tdfs.feature_type, ...]] = {
     "rsa:2048": (),
+    "rsa:4096": ("session-key-rsa4096",),
     "ec:secp256r1": ("ecwrap",),
     "mlkem:768": ("session-key-mlkem",),
     "mlkem:1024": ("session-key-mlkem",),
@@ -387,9 +395,9 @@ def test_mlkem_768_roundtrip(
     assert filecmp.cmp(pt_file, rt_file)
 
 
-@pytest.mark.parametrize("session_key_algorithm", list(SESSION_KEY_FEATURES))
+@pytest.mark.parametrize("session_encryption_mechanism", list(SESSION_KEY_FEATURES))
 def test_session_key_roundtrip(
-    session_key_algorithm: str,
+    session_encryption_mechanism: str,
     attribute_default_rsa: Attribute,
     encrypt_sdk: tdfs.SDK,
     decrypt_sdk: tdfs.SDK,
@@ -416,14 +424,14 @@ def test_session_key_roundtrip(
     roundtrip. The match is scoped to this TDF's policy UUID, so a concurrent
     rewrap from another xdist worker can't satisfy it.
 
-    rsa:2048 is included even though it is every SDK's default, because it is
-    requested *explicitly* here -- ordinary roundtrip tests can't pin a
-    session_key_type without becoming brittle to a future default change.
+    rsa:2048 is included explicitly here so both legacy and post-DSPX-5816 SDKs
+    (which default to mlkem:1024) are verified to honor an explicit rsa:2048
+    override.
     """
     if not in_focus & {encrypt_sdk, decrypt_sdk}:
         pytest.skip(f"Not in focus: encrypt={encrypt_sdk}, decrypt={decrypt_sdk}")
     pfs = tdfs.get_platform_features()
-    required = SESSION_KEY_FEATURES[session_key_algorithm]
+    required = SESSION_KEY_FEATURES[session_encryption_mechanism]
     pfs.skip_if_unsupported("audit-session-key-type", *required)
     decrypt_sdk.skip_if_unsupported(*required)
     tdfs.skip_connectrpc_skew(encrypt_sdk, decrypt_sdk, pfs)
@@ -441,15 +449,20 @@ def test_session_key_roundtrip(
     policy_uuid = manifest.encryptionInformation.policy_object.uuid
 
     mark = audit_logs.mark("before_decrypt")
-    rt_file = encrypted_tdf.rt_file(ct_file, decrypt_sdk, variant=session_key_algorithm)
+    rt_file = encrypted_tdf.rt_file(
+        ct_file, decrypt_sdk, variant=session_encryption_mechanism
+    )
     decrypt_sdk.decrypt(
-        ct_file, rt_file, "ztdf", session_key_algorithm=session_key_algorithm
+        ct_file,
+        rt_file,
+        "ztdf",
+        session_encryption_mechanism=session_encryption_mechanism,
     )
     assert filecmp.cmp(pt_file, rt_file, shallow=False)
 
     audit_logs.assert_rewrap_success(
         policy_uuid=policy_uuid,
-        session_key_type=session_key_algorithm,
+        session_key_type=session_encryption_mechanism,
         since_mark=mark,
     )
 
@@ -502,3 +515,250 @@ def test_mlkem_1024_roundtrip(
     rt_file = encrypted_tdf.rt_file(ct_file, decrypt_sdk)
     decrypt_sdk.decrypt(ct_file, rt_file, "ztdf")
     assert filecmp.cmp(pt_file, rt_file)
+
+
+@pytest.mark.parametrize("kao_mechanism", ["rsa", "mlkem:768", "mlkem:1024"])
+def test_default_session_encryption_mechanism_mlkem_1024(
+    kao_mechanism: str,
+    request: pytest.FixtureRequest,
+    encrypt_sdk: tdfs.SDK,
+    decrypt_sdk: tdfs.SDK,
+    pt_file: Path,
+    in_focus: set[tdfs.SDK],
+    encrypted_tdf: EncryptFactory,
+    audit_logs: AuditLogAsserter,
+):
+    """Omitting session encryption mechanism defaults to mlkem:1024 across KAO types.
+
+    Per DSPX-5816, all SDKs default omitted decrypts to mlkem:1024 uniformly
+    regardless of the TDF's KAO wrapping mechanism (classical RSA, ML-KEM-768,
+    or ML-KEM-1024) -- no per-envelope ML-KEM level inference is performed.
+    """
+    if not in_focus & {encrypt_sdk, decrypt_sdk}:
+        pytest.skip(f"Not in focus: encrypt={encrypt_sdk}, decrypt={decrypt_sdk}")
+    pfs = tdfs.get_platform_features()
+    pfs.skip_if_unsupported("audit-session-key-type", "session-key-mlkem")
+    decrypt_sdk.skip_if_unsupported("session-encryption-mechanism-default-mlkem")
+
+    if kao_mechanism == "rsa":
+        attr: Attribute = request.getfixturevalue("attribute_default_rsa")
+    else:
+        pfs.skip_if_unsupported("key_management", "autoconfigure", "mechanism-mlkem")
+        encrypt_sdk.skip_if_unsupported(
+            "key_management", "autoconfigure", "mechanism-mlkem"
+        )
+        fixture_name = (
+            "attribute_with_mlkem_768_key"
+            if kao_mechanism == "mlkem:768"
+            else "attribute_with_mlkem_1024_key"
+        )
+        attr, _ = request.getfixturevalue(fixture_name)
+
+    tdfs.skip_connectrpc_skew(encrypt_sdk, decrypt_sdk, pfs)
+    tdfs.skip_hexless_skew(encrypt_sdk, decrypt_sdk)
+
+    ct_file = encrypted_tdf(
+        encrypt_sdk,
+        attr_values=attr.value_fqns,
+        target_mode=tdfs.select_target_version(encrypt_sdk, decrypt_sdk),
+    )
+
+    manifest = tdfs.manifest(ct_file)
+    assert len(manifest.encryptionInformation.keyAccess) == 1
+    policy_uuid = manifest.encryptionInformation.policy_object.uuid
+
+    mark = audit_logs.mark("before_decrypt")
+    rt_file = encrypted_tdf.rt_file(
+        ct_file, decrypt_sdk, variant=f"default-mlkem1024-{kao_mechanism}"
+    )
+    decrypt_sdk.decrypt(ct_file, rt_file, "ztdf")
+    assert filecmp.cmp(pt_file, rt_file, shallow=False)
+
+    audit_logs.assert_rewrap_success(
+        policy_uuid=policy_uuid,
+        session_key_type="mlkem:1024",
+        since_mark=mark,
+    )
+
+
+@pytest.fixture(scope="module")
+def attribute_with_mlkem_and_ec_keys(
+    otdfctl: OpentdfCommandLineTool,
+    key_mlkem_768: KasKey,
+    managed_key_km2_ec: KasKey,
+    otdf_client_scs: SubjectConditionSet,
+    temporary_namespace: Namespace,
+) -> tuple[Attribute, list[str]]:
+    """Create an ALL_OF attribute with both ML-KEM-768 (km1) and EC (km2) keys."""
+    return _create_keyed_attribute(
+        otdfctl,
+        temporary_namespace,
+        "mlkem-ec-split-test",
+        [("mlkem768", key_mlkem_768), ("ec1", managed_key_km2_ec)],
+        otdf_client_scs,
+        "mechanism-mlkem",
+    )
+
+
+def _assert_mlkem_ec_split_manifest(
+    ct_file: Path,
+    expected_kids: set[str],
+    mlkem_kid: str,
+    kas_url_km1: str,
+    kas_url_km2: str,
+) -> str:
+    """Validate a 2-KAO ML-KEM-768 + EC split manifest and return its policy UUID."""
+    manifest = tdfs.manifest(ct_file)
+    kaos = manifest.encryptionInformation.keyAccess
+    assert len(kaos) == 2
+
+    manifest_kids = {kao.kid for kao in kaos}
+    assert manifest_kids == expected_kids, (
+        f"Expected key IDs {expected_kids} but got {manifest_kids}"
+    )
+
+    manifest_urls = {kao.url for kao in kaos}
+    assert manifest_urls == {kas_url_km1, kas_url_km2}, (
+        f"Expected KAS URLs {{{kas_url_km1}, {kas_url_km2}}} but got {manifest_urls}"
+    )
+
+    mlkem_kao = next(kao for kao in kaos if kao.kid == mlkem_kid)
+    _assert_mlkem_kao(
+        mlkem_kao,
+        expected_kids={mlkem_kid},
+        expected_url=kas_url_km1,
+        min_ciphertext_size=MLKEM768_CIPHERTEXT_SIZE,
+    )
+    other_kao = next(kao for kao in kaos if kao.kid != mlkem_kid)
+    assert other_kao.type == "ec-wrapped", (
+        f"Expected companion KAO to be ec-wrapped, got {other_kao.type!r}"
+    )
+    return manifest.encryptionInformation.policy_object.uuid
+
+
+def test_mlkem_mixed_kao_default_session_mechanism(
+    attribute_with_mlkem_and_ec_keys: tuple[Attribute, list[str]],
+    key_mlkem_768: KasKey,
+    encrypt_sdk: tdfs.SDK,
+    decrypt_sdk: tdfs.SDK,
+    pt_file: Path,
+    kas_url_km1: str,
+    kas_url_km2: str,
+    in_focus: set[tdfs.SDK],
+    encrypted_tdf: EncryptFactory,
+    audit_logs: AuditLogAsserter,
+):
+    """Mixed-KAO split-key TDF (ML-KEM-768 + EC) defaults both KAOs to mlkem:1024."""
+    if not in_focus & {encrypt_sdk, decrypt_sdk}:
+        pytest.skip(f"Not in focus: encrypt={encrypt_sdk}, decrypt={decrypt_sdk}")
+    pfs = tdfs.get_platform_features()
+    pfs.skip_if_unsupported(
+        "key_management",
+        "autoconfigure",
+        "ecwrap",
+        "mechanism-mlkem",
+        "audit-session-key-type",
+        "session-key-mlkem",
+    )
+    encrypt_sdk.skip_if_unsupported(
+        "key_management", "autoconfigure", "ecwrap", "mechanism-mlkem"
+    )
+    decrypt_sdk.skip_if_unsupported(
+        "ecwrap", "session-encryption-mechanism-default-mlkem"
+    )
+    tdfs.skip_connectrpc_skew(encrypt_sdk, decrypt_sdk, pfs)
+    tdfs.skip_hexless_skew(encrypt_sdk, decrypt_sdk)
+
+    attr, key_ids = attribute_with_mlkem_and_ec_keys
+    ct_file = encrypted_tdf(
+        encrypt_sdk,
+        attr_values=attr.value_fqns,
+        target_mode=tdfs.select_target_version(encrypt_sdk, decrypt_sdk),
+    )
+    policy_uuid = _assert_mlkem_ec_split_manifest(
+        ct_file,
+        expected_kids=set(key_ids),
+        mlkem_kid=key_mlkem_768.key.key_id,
+        kas_url_km1=kas_url_km1,
+        kas_url_km2=kas_url_km2,
+    )
+
+    mark = audit_logs.mark("before_decrypt")
+    rt_file = encrypted_tdf.rt_file(ct_file, decrypt_sdk, variant="mixed-default")
+    decrypt_sdk.decrypt(ct_file, rt_file, "ztdf")
+    assert filecmp.cmp(pt_file, rt_file, shallow=False)
+
+    audit_logs.assert_rewrap_success(
+        policy_uuid=policy_uuid,
+        session_key_type="mlkem:1024",
+        min_count=2,
+        since_mark=mark,
+    )
+
+
+@pytest.mark.parametrize("session_encryption_mechanism", ["rsa:2048", "rsa:4096"])
+def test_mlkem_mixed_kao_explicit_session_override(
+    session_encryption_mechanism: str,
+    attribute_with_mlkem_and_ec_keys: tuple[Attribute, list[str]],
+    key_mlkem_768: KasKey,
+    encrypt_sdk: tdfs.SDK,
+    decrypt_sdk: tdfs.SDK,
+    pt_file: Path,
+    kas_url_km1: str,
+    kas_url_km2: str,
+    in_focus: set[tdfs.SDK],
+    encrypted_tdf: EncryptFactory,
+    audit_logs: AuditLogAsserter,
+):
+    """Explicit rsa:2048/rsa:4096 override applies to both KAOs of a mixed ML-KEM+EC TDF."""
+    if not in_focus & {encrypt_sdk, decrypt_sdk}:
+        pytest.skip(f"Not in focus: encrypt={encrypt_sdk}, decrypt={decrypt_sdk}")
+    pfs = tdfs.get_platform_features()
+    required = SESSION_KEY_FEATURES[session_encryption_mechanism]
+    pfs.skip_if_unsupported(
+        "key_management",
+        "autoconfigure",
+        "ecwrap",
+        "mechanism-mlkem",
+        "audit-session-key-type",
+        *required,
+    )
+    encrypt_sdk.skip_if_unsupported(
+        "key_management", "autoconfigure", "ecwrap", "mechanism-mlkem"
+    )
+    decrypt_sdk.skip_if_unsupported("ecwrap", *required)
+    tdfs.skip_connectrpc_skew(encrypt_sdk, decrypt_sdk, pfs)
+    tdfs.skip_hexless_skew(encrypt_sdk, decrypt_sdk)
+
+    attr, key_ids = attribute_with_mlkem_and_ec_keys
+    ct_file = encrypted_tdf(
+        encrypt_sdk,
+        attr_values=attr.value_fqns,
+        target_mode=tdfs.select_target_version(encrypt_sdk, decrypt_sdk),
+    )
+    policy_uuid = _assert_mlkem_ec_split_manifest(
+        ct_file,
+        expected_kids=set(key_ids),
+        mlkem_kid=key_mlkem_768.key.key_id,
+        kas_url_km1=kas_url_km1,
+        kas_url_km2=kas_url_km2,
+    )
+
+    mark = audit_logs.mark("before_decrypt")
+    rt_file = encrypted_tdf.rt_file(
+        ct_file, decrypt_sdk, variant=f"mixed-{session_encryption_mechanism}"
+    )
+    decrypt_sdk.decrypt(
+        ct_file,
+        rt_file,
+        "ztdf",
+        session_encryption_mechanism=session_encryption_mechanism,
+    )
+    assert filecmp.cmp(pt_file, rt_file, shallow=False)
+
+    audit_logs.assert_rewrap_success(
+        policy_uuid=policy_uuid,
+        session_key_type=session_encryption_mechanism,
+        min_count=2,
+        since_mark=mark,
+    )
