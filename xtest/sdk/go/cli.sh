@@ -16,7 +16,8 @@
 #  XT_WITH_ASSERTION_VERIFICATION_KEYS [string] - Path to assertion verification private key file
 #  XT_WITH_ATTRIBUTES [string] - Attributes to be used for encryption
 #  XT_WITH_MIME_TYPE [string] - MIME type for the encrypted file
-#  XT_WITH_SESSION_KEY_ALGORITHM [string] - Rewrap session key algorithm for decryption (e.g. mlkem:768)
+#  XT_WITH_SESSION_ENCRYPTION_MECHANISM [string] - Rewrap session encryption mechanism for decryption (e.g. mlkem:1024, rsa:4096)
+#  XT_WITH_SESSION_KEY_ALGORITHM [string] - Deprecated alias for XT_WITH_SESSION_ENCRYPTION_MECHANISM
 #  XT_WITH_PLAINTEXT_RANGE [string] - <offset>:<length> plaintext bytes to decrypt; empty length means to the end
 #  XT_CLI_LOG [string] - File to append diagnostics to, such as the SDK command line (default: stderr)
 #
@@ -168,9 +169,13 @@ if [ "$1" == "supports" ]; then
       exit $?
       ;;
     session-key-mlkem)
-      # Unlike the java/js help text, otdfctl's decrypt help enum and its
-      # --session-key-algorithm parser gained mlkem:* in the same commit
-      # (opentdf/platform#3814), so the help text is a reliable signal here.
+      # Newer otdfctl builds advertise session-key-mlkem in --version --json's
+      # supported_features list. Fall back to grepping `help decrypt` so older
+      # builds from opentdf/platform#3814 (which gained mlkem:* in the help enum
+      # and parser in the same commit) keep passing.
+      if "${cmd[@]}" --version --json 2>/dev/null | jq -e --arg f "$2" '.supported_features | index($f)' >/dev/null 2>&1; then
+        exit 0
+      fi
       set -o pipefail
       "${cmd[@]}" help decrypt | grep -iE 'mlkem:768|mlkem:1024'
       exit $?
@@ -183,7 +188,7 @@ if [ "$1" == "supports" ]; then
       "${cmd[@]}" help decrypt | grep -- '--offset'
       exit $?
       ;;
-    dpop | dpop_nonce_challenge | http_range_source)
+    dpop | dpop_nonce_challenge | http_range_source | session-encryption-mechanism-default-mlkem | session-key-rsa4096)
       set -o pipefail
       "${cmd[@]}" --version --json | jq -e --arg f "$2" '.supported_features |
  index($f)'
@@ -302,15 +307,26 @@ elif [ "$1" == "decrypt" ]; then
   if [ -n "$XT_WITH_ASSERTION_VERIFICATION_KEYS" ]; then
     args+=(--with-assertion-verification-keys "$XT_WITH_ASSERTION_VERIFICATION_KEYS")
   fi
-  if [[ -n "$XT_WITH_SESSION_KEY_ALGORITHM" ]]; then
-    # otdfctl quietly falls back to rsa:2048 for any value its parser doesn't
-    # know, so refuse anything this build's help doesn't list rather than let a
-    # forced run (XT_FORCE_SUPPORTS) pass with the wrong session key.
-    if ! "${cmd[@]}" help decrypt | grep -F -- "$XT_WITH_SESSION_KEY_ALGORITHM" >/dev/null; then
-      echo "otdfctl does not list session key algorithm [$XT_WITH_SESSION_KEY_ALGORITHM]" >&2
+  if [[ -n "$XT_WITH_SESSION_ENCRYPTION_MECHANISM" && -n "$XT_WITH_SESSION_KEY_ALGORITHM" && "$XT_WITH_SESSION_ENCRYPTION_MECHANISM" != "$XT_WITH_SESSION_KEY_ALGORITHM" ]]; then
+    echo "Conflicting XT_WITH_SESSION_ENCRYPTION_MECHANISM [$XT_WITH_SESSION_ENCRYPTION_MECHANISM] and XT_WITH_SESSION_KEY_ALGORITHM [$XT_WITH_SESSION_KEY_ALGORITHM]" >&2
+    exit 1
+  fi
+  session_encryption_mechanism="${XT_WITH_SESSION_ENCRYPTION_MECHANISM:-$XT_WITH_SESSION_KEY_ALGORITHM}"
+  if [[ -n "$session_encryption_mechanism" ]]; then
+    decrypt_help=$("${cmd[@]}" help decrypt)
+    # Older otdfctl builds quietly fall back to rsa:2048 for any value their
+    # parser doesn't know, so refuse anything this build's help doesn't list
+    # rather than let a forced run (XT_FORCE_SUPPORTS) pass with the wrong
+    # session key.
+    if ! grep -Fq -- "$session_encryption_mechanism" <<<"$decrypt_help"; then
+      echo "otdfctl does not list session encryption mechanism [$session_encryption_mechanism]" >&2
       exit 1
     fi
-    args+=(--session-key-algorithm "$XT_WITH_SESSION_KEY_ALGORITHM")
+    if grep -q -- '--session-encryption-mechanism' <<<"$decrypt_help"; then
+      args+=(--session-encryption-mechanism "$session_encryption_mechanism")
+    else
+      args+=(--session-key-algorithm "$session_encryption_mechanism")
+    fi
   fi
   if [ "$XT_WITH_VERIFY_ASSERTIONS" == 'false' ]; then
     args+=(--no-verify-assertions)
