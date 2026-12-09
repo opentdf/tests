@@ -6,19 +6,26 @@ These tests verify:
   mlkem:768, mlkem:1024) via KAS rewrap audit logs.
 - Default mlkem:1024 session encryption across classical, ML-KEM, and mixed-KAO
   split-key TDFs.
+- Automatic one-time rsa:4096 fallback on omitted defaults vs. explicit
+  fail-closed behavior against an ML-KEM-disabled KAS (km3).
 """
 
 import base64
 import filecmp
+import json
+import os
+import subprocess
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 import pytest
 
 import tdfs
-from abac import Attribute, KasKey, Namespace, SubjectConditionSet
+from abac import Attribute, KasEntry, KasKey, Namespace, SubjectConditionSet
 from audit_logs import AuditLogAsserter
 from fixtures.encryption import EncryptFactory
-from fixtures.keys import _create_keyed_attribute
+from fixtures.keys import _create_keyed_attribute, _get_or_create_key
 from otdfctl import OpentdfCommandLineTool
 from tdfs import KeyAccessObject
 
@@ -760,5 +767,313 @@ def test_mlkem_mixed_kao_explicit_session_override(
         policy_uuid=policy_uuid,
         session_key_type=session_encryption_mechanism,
         min_count=2,
+        since_mark=mark,
+    )
+
+
+def _km3_log_path() -> Path | None:
+    """Return km3's log file path from env or auto-discovery, or None if absent."""
+    if p := os.getenv("KAS_KM3_LOG_FILE"):
+        return Path(p)
+    platform_dir = os.getenv("PLATFORM_DIR", "../../platform")
+    candidate = Path(platform_dir) / "logs" / "kas-km3.log"
+    return candidate if candidate.exists() else None
+
+
+def _kas_base_url(kas_url: str) -> str:
+    parsed = urllib.parse.urlparse(kas_url)
+    return f"{parsed.scheme}://{parsed.netloc}"
+
+
+def _kas_healthz_ok(kas_url: str) -> bool:
+    url = f"{_kas_base_url(kas_url)}/healthz"
+    try:
+        with urllib.request.urlopen(url, timeout=5) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
+def _kas_supports_algorithm_at(kas_url: str, algorithm: str) -> bool:
+    url = f"{_kas_base_url(kas_url)}/kas.AccessService/PublicKey"
+    data = json.dumps({"algorithm": algorithm}).encode()
+    req = urllib.request.Request(
+        url, data=data, headers={"Content-Type": "application/json"}
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
+def _km3_mlkem_disabled_reason(kas_url_km3: str) -> str | None:
+    """Return None if km3 is reachable and has ML-KEM disabled, else a skip reason.
+
+    In CI (.github/workflows/xtest.yml), kas-km3 is started without
+    ``pqc-enabled: true`` (so both ``preview.hybrid_tdf_enabled`` and
+    ``preview.mlkem_tdf_enabled`` are false) and with ``log-level: debug``.
+    In local environments (e.g. otdf-local), km3 may not be running or may be
+    configured with PQC enabled, in which case these tests skip cleanly.
+    """
+    if not _kas_healthz_ok(kas_url_km3):
+        return f"km3 KAS at {kas_url_km3} is not reachable"
+
+    log = _km3_log_path()
+    if log and log.exists():
+        found_config = False
+        try:
+            with log.open() as f:
+                for line in f:
+                    try:
+                        entry = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if entry.get("msg") == "kas config loaded" and isinstance(
+                        entry.get("config"), dict
+                    ):
+                        found_config = True
+                        cfg = entry["config"]
+                        preview = cfg.get("preview")
+                        preview_dict = preview if isinstance(preview, dict) else {}
+                        if (
+                            preview_dict.get("mlkem_tdf_enabled") is True
+                            or preview_dict.get("hybrid_tdf_enabled") is True
+                            or cfg.get("hybrid_tdf_enabled") is True
+                        ):
+                            return "km3 KAS has ML-KEM/hybrid TDF enabled in kas config"
+                    if entry.get(
+                        "msg"
+                    ) == "kas trust mechanisms initialized" and isinstance(
+                        entry.get("mechanisms"), list
+                    ):
+                        mechs = entry["mechanisms"]
+                        if any(
+                            isinstance(m, str)
+                            and (m.startswith("mlkem:") or m.startswith("hpqt:"))
+                            for m in mechs
+                        ):
+                            return f"km3 KAS advertises PQC mechanisms: {mechs}"
+        except OSError:
+            pass
+        if found_config:
+            return None
+
+    # Fallback when km3's debug startup log is unavailable. A PublicKey probe
+    # only reports whether a PQC *key* is registered, not whether the ML-KEM
+    # rewrap session path is disabled, so it can only prove "enabled".
+    for alg in ("mlkem:768", "mlkem:1024", "hpqt:xwing"):
+        if _kas_supports_algorithm_at(kas_url_km3, alg):
+            return f"km3 KAS advertises PQC public key for {alg}"
+    return "cannot confirm km3 has ML-KEM disabled: kas config log unavailable"
+
+
+@pytest.fixture(scope="module")
+def attribute_km3_rsa(
+    otdfctl: OpentdfCommandLineTool,
+    kas_entry_km3: KasEntry,
+    kas_url_km3: str,
+    root_key: str,
+    otdf_client_scs: SubjectConditionSet,
+    temporary_namespace: Namespace,
+) -> tuple[Attribute, KasKey]:
+    """Create an RSA-2048 managed key and attribute on km3 (ML-KEM-disabled KAS)."""
+    tdfs.get_platform_features().skip_if_unsupported("key_management")
+    reason = _km3_mlkem_disabled_reason(kas_url_km3)
+    if reason is not None:
+        pytest.skip(reason)
+
+    key = _get_or_create_key(
+        otdfctl, kas_entry_km3, "km3-pqc-fallback-rsa", "rsa:2048", root_key
+    )
+    attr, _ = _create_keyed_attribute(
+        otdfctl,
+        temporary_namespace,
+        "km3-pqc-fallback",
+        [("rsa", key)],
+        otdf_client_scs,
+    )
+    return attr, key
+
+
+@pytest.fixture(scope="module")
+def attribute_km1_and_km3_mixed_kas(
+    otdfctl: OpentdfCommandLineTool,
+    managed_key_km1_rsa: KasKey,
+    kas_entry_km3: KasEntry,
+    kas_url_km3: str,
+    root_key: str,
+    otdf_client_scs: SubjectConditionSet,
+    temporary_namespace: Namespace,
+) -> tuple[Attribute, KasKey, KasKey]:
+    """Create a 2-KAO ALL_OF attribute spanning km1 (ML-KEM-enabled) and km3 (disabled)."""
+    tdfs.get_platform_features().skip_if_unsupported("key_management")
+    reason = _km3_mlkem_disabled_reason(kas_url_km3)
+    if reason is not None:
+        pytest.skip(reason)
+
+    km3_key = _get_or_create_key(
+        otdfctl, kas_entry_km3, "km3-pqc-fallback-rsa", "rsa:2048", root_key
+    )
+    attr, _ = _create_keyed_attribute(
+        otdfctl,
+        temporary_namespace,
+        "km1-km3-pqc-fallback",
+        [("km1", managed_key_km1_rsa), ("km3", km3_key)],
+        otdf_client_scs,
+    )
+    return attr, managed_key_km1_rsa, km3_key
+
+
+def test_default_session_mechanism_fallback_on_mlkem_disabled_kas(
+    attribute_km3_rsa: tuple[Attribute, KasKey],
+    encrypt_sdk: tdfs.SDK,
+    decrypt_sdk: tdfs.SDK,
+    pt_file: Path,
+    kas_url_km3: str,
+    in_focus: set[tdfs.SDK],
+    encrypted_tdf: EncryptFactory,
+    audit_logs: AuditLogAsserter,
+):
+    """Omitted default mlkem:1024 automatically falls back once to rsa:4096 on km3."""
+    if not in_focus & {encrypt_sdk, decrypt_sdk}:
+        pytest.skip(f"Not in focus: encrypt={encrypt_sdk}, decrypt={decrypt_sdk}")
+    pfs = tdfs.get_platform_features()
+    pfs.skip_if_unsupported("key_management", "autoconfigure")
+    encrypt_sdk.skip_if_unsupported("key_management", "autoconfigure")
+    decrypt_sdk.skip_if_unsupported("session-encryption-mechanism-default-mlkem")
+    tdfs.skip_connectrpc_skew(encrypt_sdk, decrypt_sdk, pfs)
+    tdfs.skip_hexless_skew(encrypt_sdk, decrypt_sdk)
+
+    attr, key = attribute_km3_rsa
+    ct_file = encrypted_tdf(
+        encrypt_sdk,
+        attr_values=attr.value_fqns,
+        target_mode=tdfs.select_target_version(encrypt_sdk, decrypt_sdk),
+    )
+
+    manifest = tdfs.manifest(ct_file)
+    (kao,) = manifest.encryptionInformation.keyAccess
+    assert kao.url == kas_url_km3
+    assert kao.kid == key.key.key_id
+    policy_uuid = manifest.encryptionInformation.policy_object.uuid
+
+    mark = audit_logs.mark("before_decrypt")
+    rt_file = encrypted_tdf.rt_file(ct_file, decrypt_sdk, variant="km3-fallback")
+    decrypt_sdk.decrypt(ct_file, rt_file, "ztdf")
+    assert filecmp.cmp(pt_file, rt_file, shallow=False)
+
+    if "audit-session-key-type" in pfs.features:
+        audit_logs.assert_rewrap_success(
+            policy_uuid=policy_uuid,
+            key_id=key.key.key_id,
+            session_key_type="rsa:4096",
+            since_mark=mark,
+        )
+    else:
+        audit_logs.assert_rewrap_success(
+            policy_uuid=policy_uuid,
+            key_id=key.key.key_id,
+            since_mark=mark,
+        )
+
+
+def test_explicit_mlkem_fails_closed_on_mlkem_disabled_kas(
+    attribute_km3_rsa: tuple[Attribute, KasKey],
+    encrypt_sdk: tdfs.SDK,
+    decrypt_sdk: tdfs.SDK,
+    kas_url_km3: str,
+    in_focus: set[tdfs.SDK],
+    encrypted_tdf: EncryptFactory,
+):
+    """Explicit session_encryption_mechanism='mlkem:1024' fails closed on km3."""
+    if not in_focus & {encrypt_sdk, decrypt_sdk}:
+        pytest.skip(f"Not in focus: encrypt={encrypt_sdk}, decrypt={decrypt_sdk}")
+    pfs = tdfs.get_platform_features()
+    pfs.skip_if_unsupported("key_management", "autoconfigure")
+    encrypt_sdk.skip_if_unsupported("key_management", "autoconfigure")
+    decrypt_sdk.skip_if_unsupported("session-key-mlkem")
+    tdfs.skip_connectrpc_skew(encrypt_sdk, decrypt_sdk, pfs)
+    tdfs.skip_hexless_skew(encrypt_sdk, decrypt_sdk)
+
+    attr, key = attribute_km3_rsa
+    ct_file = encrypted_tdf(
+        encrypt_sdk,
+        attr_values=attr.value_fqns,
+        target_mode=tdfs.select_target_version(encrypt_sdk, decrypt_sdk),
+    )
+
+    manifest = tdfs.manifest(ct_file)
+    (kao,) = manifest.encryptionInformation.keyAccess
+    assert kao.url == kas_url_km3
+    assert kao.kid == key.key.key_id
+
+    rt_file = encrypted_tdf.rt_file(
+        ct_file, decrypt_sdk, variant="km3-explicit-mlkem-fail"
+    )
+    with pytest.raises(subprocess.CalledProcessError):
+        decrypt_sdk.decrypt(
+            ct_file,
+            rt_file,
+            "ztdf",
+            expect_error=True,
+            session_encryption_mechanism="mlkem:1024",
+        )
+
+
+def test_mixed_kas_independent_session_mechanism_fallback(
+    attribute_km1_and_km3_mixed_kas: tuple[Attribute, KasKey, KasKey],
+    encrypt_sdk: tdfs.SDK,
+    decrypt_sdk: tdfs.SDK,
+    pt_file: Path,
+    kas_url_km1: str,
+    kas_url_km3: str,
+    in_focus: set[tdfs.SDK],
+    encrypted_tdf: EncryptFactory,
+    audit_logs: AuditLogAsserter,
+):
+    """Per-KAS fallback: km1 succeeds with mlkem:1024 while km3 falls back to rsa:4096."""
+    if not in_focus & {encrypt_sdk, decrypt_sdk}:
+        pytest.skip(f"Not in focus: encrypt={encrypt_sdk}, decrypt={decrypt_sdk}")
+    pfs = tdfs.get_platform_features()
+    pfs.skip_if_unsupported(
+        "key_management",
+        "autoconfigure",
+        "audit-session-key-type",
+        "session-key-mlkem",
+    )
+    encrypt_sdk.skip_if_unsupported("key_management", "autoconfigure")
+    decrypt_sdk.skip_if_unsupported("session-encryption-mechanism-default-mlkem")
+    tdfs.skip_connectrpc_skew(encrypt_sdk, decrypt_sdk, pfs)
+    tdfs.skip_hexless_skew(encrypt_sdk, decrypt_sdk)
+
+    attr, km1_key, km3_key = attribute_km1_and_km3_mixed_kas
+    ct_file = encrypted_tdf(
+        encrypt_sdk,
+        attr_values=attr.value_fqns,
+        target_mode=tdfs.select_target_version(encrypt_sdk, decrypt_sdk),
+    )
+
+    manifest = tdfs.manifest(ct_file)
+    kaos = manifest.encryptionInformation.keyAccess
+    assert len(kaos) == 2
+    assert {kao.url for kao in kaos} == {kas_url_km1, kas_url_km3}
+    policy_uuid = manifest.encryptionInformation.policy_object.uuid
+
+    mark = audit_logs.mark("before_decrypt")
+    rt_file = encrypted_tdf.rt_file(ct_file, decrypt_sdk, variant="km1-km3-fallback")
+    decrypt_sdk.decrypt(ct_file, rt_file, "ztdf")
+    assert filecmp.cmp(pt_file, rt_file, shallow=False)
+
+    audit_logs.assert_rewrap_success(
+        policy_uuid=policy_uuid,
+        key_id=km1_key.key.key_id,
+        session_key_type="mlkem:1024",
+        since_mark=mark,
+    )
+    audit_logs.assert_rewrap_success(
+        policy_uuid=policy_uuid,
+        key_id=km3_key.key.key_id,
+        session_key_type="rsa:4096",
         since_mark=mark,
     )
