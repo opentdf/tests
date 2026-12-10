@@ -398,9 +398,11 @@ def flip_byte_in_segment(index: int, sizes: list[int]) -> Callable[[bytes], byte
 
 
 #: The segment hash, or the AES-GCM tag when a reader only decrypts the
-#: segments it reads (java: AEADBadTagException; node: "Cipher job failed").
+#: segments it reads (go: "message authentication failed"; java:
+#: AEADBadTagException "Tag mismatch"; node: "Cipher job failed").
 SEGMENT_REJECTED = re.compile(
-    rb"segment|integrity|tamper|tag mismatch|cipher job failed", re.IGNORECASE
+    rb"segment|integrity|tamper|tag mismatch|cipher job failed|message authentication failed",
+    re.IGNORECASE,
 )
 
 #: Sources the tamper cases run through; their reads are not accounted.

@@ -4,6 +4,7 @@ import argparse
 
 import pytest
 
+import test_partial_decrypt
 from fixtures import sparse
 
 
@@ -108,3 +109,14 @@ class TestGateAndMarkdown:
         assert "Seed 99" in md
         assert "go@main" in md
         assert "skipped: a\\|b c" in md
+
+    @pytest.mark.parametrize(
+        "output",
+        [
+            b"gcm.Open failed: cipher: message authentication failed",
+            b"javax.crypto.AEADBadTagException: Tag mismatch!",
+            b"Error: Cipher job failed",
+        ],
+    )
+    def test_segment_rejected_matches_sdk_gcm_errors(self, output: bytes) -> None:
+        assert test_partial_decrypt.SEGMENT_REJECTED.search(output) is not None
