@@ -7,22 +7,22 @@ on:
         required: false
         type: string
         default: main
-        description: "platform ref: branch, tag (e.g. service/v0.12.0), commit SHA, 'latest', or 'lts'"
+        description: "platform ref: space-separated branches, tags (e.g. service/v0.25.6), minor lines (e.g. 0.25.x), commit SHAs, 'latest', or 'lts' (expands to latest patch per supported LTS line)"
       otdfctl-ref:
         required: false
         type: string
         default: main
-        description: "otdfctl ref: branch, tag (e.g. v0.29.0), commit SHA, 'latest', or 'lts'"
+        description: "otdfctl ref: space-separated branches, tags (e.g. v0.36.0), minor lines (e.g. 0.36.x), commit SHAs, 'latest', or 'lts'"
       js-ref:
         required: false
         type: string
         default: main
-        description: "web-sdk ref: branch, tag (e.g. sdk/0.9.0 or 0.9.0-beta.84), commit SHA, 'latest', or 'lts'"
+        description: "web-sdk ref: space-separated branches, tags (e.g. sdk-v0.22.0 or 0.9.0-beta.84), minor lines (e.g. 0.22.x), commit SHAs, 'latest', or 'lts'"
       java-ref:
         required: false
         type: string
         default: main
-        description: "java-sdk ref: branch, tag (e.g. v0.12.0), commit SHA, 'latest', or 'lts'"
+        description: "java-sdk ref: space-separated branches, tags (e.g. v0.18.0), minor lines (e.g. 0.18.x), commit SHAs, 'latest', or 'lts'"
       focus-sdk:
         required: false
         type: string
@@ -238,15 +238,19 @@ jobs:
           if [[ $CRON_NIGHTLY == 'true' ]]; then
             echo "Running nightly tests"
             echo "DEFAULT_TAGS=main latest" >> "$GITHUB_ENV"
+            echo "DEFAULT_PLATFORM_TAGS=main latest lts" >> "$GITHUB_ENV"
           elif [[ $CRON_MONDAY_WEDNESDAY == 'true' ]]; then
             echo "Running Monday/Wednesday tests"
             echo "DEFAULT_TAGS=main" >> "$GITHUB_ENV"
+            echo "DEFAULT_PLATFORM_TAGS=main" >> "$GITHUB_ENV"
           elif [[ $CRON_WEEKLY == 'true' ]]; then
             echo "Running weekly tests"
             echo "DEFAULT_TAGS=main latest" >> "$GITHUB_ENV"
+            echo "DEFAULT_PLATFORM_TAGS=main latest lts" >> "$GITHUB_ENV"
           else
             echo "Running PR, Workflow Dispatch, or manual trigger"
             echo "DEFAULT_TAGS=main latest" >> "$GITHUB_ENV"
+            echo "DEFAULT_PLATFORM_TAGS=main latest lts" >> "$GITHUB_ENV"
           fi
         env:
           CRON_NIGHTLY: ${{ github.event.schedule == '30 6 * * *' }}
@@ -341,10 +345,11 @@ jobs:
 
             const sdkMgrDir = path.join(process.env.GITHUB_WORKSPACE, 'otdf-sdk', 'otdf-sdk-mgr');
             const defaultTags = process.env.DEFAULT_TAGS || 'main';
+            const defaultPlatformTags = process.env.DEFAULT_PLATFORM_TAGS || defaultTags;
             core.setOutput('default-tags', defaultTags);
 
             const refs = {
-              platform: process.env.PLATFORM_REF || defaultTags,
+              platform: process.env.PLATFORM_REF || defaultPlatformTags,
               go: process.env.OTDFCTL_REF || defaultTags,
               js: process.env.JS_REF || defaultTags,
               java: process.env.JAVA_REF || defaultTags

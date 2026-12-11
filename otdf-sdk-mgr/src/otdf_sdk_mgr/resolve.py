@@ -56,6 +56,8 @@ MERGE_QUEUE_REGEX = (
 
 SHA_REGEX = r"^[a-f0-9]{7,64}$"
 
+MINOR_LINE_REGEX = r"^v?(?P<major>\d+)\.(?P<minor>\d+)\.x$"
+
 
 def strip_tag_infix(tag: str, infix: str) -> str | None:
     """Return the version part of an ``<infix>/vX.Y.Z`` or ``<infix>-vX.Y.Z`` tag.
@@ -213,18 +215,85 @@ def lookup_additional_options(sdk: str, version: str) -> str | None:
     return None
 
 
+def resolve_all(
+    sdk: str,
+    version: str,
+    infix: str | None,
+) -> list[ResolveResult]:
+    """Resolve a version spec to one or more concrete SHAs and tags.
+
+    Most specs resolve to a single result. The ``lts`` alias expands to every
+    release line configured in ``LTS_VERSIONS[sdk]`` (for example,
+    ``("0.11.x", "0.25.x")`` for ``platform``), preserving configured order and
+    recording ``alias="lts"`` on each result.
+    """
+    if version == "lts":
+        if sdk not in SDK_GIT_URLS:
+            return [{"sdk": sdk, "alias": version, "err": f"unknown SDK: {sdk}"}]
+        specs = LTS_VERSIONS.get(sdk)
+        if not specs:
+            return [
+                {
+                    "sdk": sdk,
+                    "alias": version,
+                    "err": (
+                        f"No LTS version defined for SDK '{sdk}'. "
+                        f"Add it to LTS_VERSIONS in config.py."
+                    ),
+                }
+            ]
+        results: list[ResolveResult] = []
+        for spec in specs:
+            res = resolve(sdk, spec, infix)
+            res["alias"] = version
+            results.append(res)
+        return results
+    return [resolve(sdk, version, infix)]
+
+
 def resolve(
     sdk: str,
     version: str,
     infix: str | None,
 ) -> ResolveResult:
-    """Resolve a version spec to a concrete SHA and tag.
+    """Resolve a single version spec to a concrete SHA and tag.
+
+    Supports branches, tags, SHAs, ``refs/pull/N``, ``main``, ``latest``,
+    minor-line selectors (``X.Y.x`` -> newest stable patch ``vX.Y.<max>``),
+    and single-entry ``lts`` configs. When ``lts`` expands to multiple release
+    lines for ``sdk``, call ``resolve_all()`` instead.
 
     For sdk='go', resolution targets the platform monorepo's otdfctl/ subtree
     (tags `otdfctl/vX.Y.Z`). Older release tags can exist there while pointing
     to a tree without otdfctl/, so they resolve against the archived
     opentdf/otdfctl repo. The `infix` argument is ignored for go.
     """
+    if version == "lts":
+        if sdk not in SDK_GIT_URLS:
+            return {"sdk": sdk, "alias": version, "err": f"unknown SDK: {sdk}"}
+        specs = LTS_VERSIONS.get(sdk, ())
+        if len(specs) == 0:
+            return {
+                "sdk": sdk,
+                "alias": version,
+                "err": (
+                    f"No LTS version defined for SDK '{sdk}'. Add it to LTS_VERSIONS in config.py."
+                ),
+            }
+        if len(specs) > 1:
+            lines = ", ".join(specs)
+            return {
+                "sdk": sdk,
+                "alias": version,
+                "err": (
+                    f"Alias 'lts' expands to multiple versions for '{sdk}' ({lines}); "
+                    f"use resolve_all() or pass an explicit minor line."
+                ),
+            }
+        res = resolve(sdk, specs[0], infix)
+        res["alias"] = version
+        return res
+
     if sdk == "go":
         result = _resolve_against("go", version, "otdfctl", SDK_GIT_URLS["platform"])
         if is_resolve_success(result) and (
@@ -353,14 +422,17 @@ def _resolve_against(
                     listed_tags.append((sha, stripped))
                     git_tags[stripped] = tag
 
+        minor_match = re.match(MINOR_LINE_REGEX, version)
+
         # For JS: explicit version refs resolve via npm first so that pre-release and
         # dist-tag refs (e.g. "0.9.0-beta.84", "next") work without a matching git tag.
-        if sdk in SDK_NPM_PACKAGES and version not in ("latest", "lts"):
+        # Minor-line selectors ("X.Y.x") resolve from git tags like "latest".
+        if sdk in SDK_NPM_PACKAGES and version not in ("latest", "lts") and not minor_match:
             npm_result = _try_resolve_js_npm(sdk, version, version, listed_tags, infix)
             if npm_result is not None:
                 return npm_result
 
-        semver_regex = r"v?\d+\.\d+\.\d+$"
+        semver_regex = r"^v?\d+\.\d+\.\d+$"
         stable_tags = [(sha, tag) for (sha, tag) in listed_tags if re.search(semver_regex, tag)]
         stable_tags.sort(key=lambda item: list(map(int, item[1].strip("v").split("."))))
         alias = version
@@ -370,14 +442,15 @@ def _resolve_against(
             # when the release has no cmdline.jar asset: the installer builds
             # the CLI against the sdk on Maven Central instead.
             matching_tags = stable_tags[-1:]
+        elif minor_match:
+            target_major = int(minor_match.group("major"))
+            target_minor = int(minor_match.group("minor"))
+            matching_tags = [
+                (sha, tag)
+                for (sha, tag) in stable_tags
+                if tuple(map(int, tag.strip("v").split(".")[:2])) == (target_major, target_minor)
+            ]
         else:
-            if version == "lts":
-                if sdk not in LTS_VERSIONS:
-                    raise ValueError(
-                        f"No LTS version defined for SDK '{sdk}'. "
-                        f"Add it to LTS_VERSIONS in config.py."
-                    )
-                version = LTS_VERSIONS[sdk]
             matching_tags = [
                 (sha, tag) for (sha, tag) in stable_tags if tag in [version, f"v{version}"]
             ]

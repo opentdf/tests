@@ -82,8 +82,12 @@ js release found on npm but not in git), dist directory, and install method;
 # List available versions
 otdf-sdk-mgr versions list go --stable --latest 3 --table
 
-# Resolve version tags to SHAs
+# Resolve version tags, minor lines (X.Y.x), or aliases (latest, lts) to SHAs.
+# `lts` expands to the newest patch on every configured LTS minor line (e.g.
+# platform -> 0.11.x and 0.25.x).
 otdf-sdk-mgr versions resolve go main latest
+otdf-sdk-mgr versions resolve platform main latest lts
+otdf-sdk-mgr versions resolve platform 0.25.x
 ```
 
 ### Other commands
