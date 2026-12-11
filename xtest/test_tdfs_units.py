@@ -79,6 +79,20 @@ class TestParseForcedSupports:
             tdfs._parse_forced_supports("hexles")
         assert "kas_uri_from_kao" not in str(excinfo.value)
 
+    @pytest.mark.parametrize(
+        "feature",
+        [
+            "session-encryption-mechanism-default-mlkem",
+            "session-key-rsa4096",
+        ],
+    )
+    def test_session_encryption_mechanism_features_are_sdk_forceable(
+        self, feature: str
+    ):
+        assert feature in tdfs.ALL_FEATURES
+        assert feature in tdfs.SDK_FORCEABLE_FEATURES
+        assert tdfs._parse_forced_supports(feature) == frozenset({feature})
+
 
 # --- Platform forced support ------------------------------------------------
 
@@ -129,6 +143,24 @@ def test_platform_override_does_not_override_sdk(monkeypatch: pytest.MonkeyPatch
     sdk = object.__new__(tdfs.SDK)
     sdk._supports = {"dpop_nonce_challenge": False}
     assert not sdk.supports("dpop_nonce_challenge")
+
+
+def test_platform_session_key_rsa4096_version_gate(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(tdfs, "FORCED_PLATFORM_SUPPORTS", frozenset())
+    monkeypatch.setattr(tdfs, "_fetch_well_known", lambda: None)
+    monkeypatch.setattr(tdfs, "_algs_from_km1_log", lambda: set())
+    monkeypatch.setattr(tdfs, "_kas_supports_algorithm", lambda _alg: False)
+
+    monkeypatch.setenv("PLATFORM_VERSION", "0.7.0")
+    assert "session-key-rsa4096" not in tdfs.PlatformFeatureSet().features
+
+    monkeypatch.setenv("PLATFORM_VERSION", "0.7.1")
+    assert "session-key-rsa4096" in tdfs.PlatformFeatureSet().features
+
+    monkeypatch.setenv("PLATFORM_VERSION", "0.29.0")
+    pfs = tdfs.PlatformFeatureSet()
+    assert "session-key-rsa4096" in pfs.features
+    assert "audit-session-key-type" in pfs.features
 
 
 def test_unknown_platform_override_names_source():

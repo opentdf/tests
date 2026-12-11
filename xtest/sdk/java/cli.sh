@@ -17,7 +17,8 @@
 #  XT_WITH_ATTRIBUTES [string] - Attributes to be used for encryption
 #  XT_WITH_MIME_TYPE [string] - MIME type for the encrypted file
 #  XT_WITH_TARGET_MODE [string] - Target spec mode for the encrypted file
-#  XT_WITH_SESSION_KEY_ALGORITHM [string] - Rewrap session key algorithm for decryption (e.g. mlkem:768)
+#  XT_WITH_SESSION_ENCRYPTION_MECHANISM [string] - Rewrap session encryption mechanism for decryption (e.g. mlkem:1024, rsa:4096)
+#  XT_WITH_SESSION_KEY_ALGORITHM [string] - Deprecated alias for XT_WITH_SESSION_ENCRYPTION_MECHANISM
 #  XT_WITH_PLAINTEXT_RANGE [string] - <offset>:<length> plaintext bytes to decrypt; empty length means to the end
 #  XT_CLI_LOG [string] - File to append diagnostics to, such as the SDK command line (default: stderr)
 #
@@ -176,14 +177,13 @@ if [ "$1" == "supports" ]; then
       java -jar "$SCRIPT_DIR"/cmdline.jar help encrypt | grep -i "mlkem:768"
       exit $?
       ;;
-    session-key-mlkem)
-      # --rewrap-key-type has long accepted "mlkem:768" as a value (its choices
-      # come from the same KeyType enum used for KAS-managed-key mechanisms),
-      # so grepping --help for it would false-positive on builds that predate
-      # KASClient actually decapsulating an ML-KEM rewrap response. Use the
-      # explicit `supports` subcommand instead, which is a hardcoded,
-      # source-controlled feature list scoped to this exact capability.
-      java -jar "$SCRIPT_DIR"/cmdline.jar supports session-key-mlkem
+    session-key-mlkem | session-encryption-mechanism-default-mlkem | session-key-rsa4096)
+      # --session-encryption-mechanism / --rewrap-key-type share the KeyType
+      # enum used for KAS-managed-key mechanisms, so grepping --help would
+      # false-positive on builds that predate KASClient supporting the
+      # capability. Use the explicit `supports` subcommand instead, which is a
+      # source-controlled feature list scoped to these exact capabilities.
+      java -jar "$SCRIPT_DIR"/cmdline.jar supports "$2"
       exit $?
       ;;
     mechanism-rsa-4096 | mechanism-ec-curves-384-521)
@@ -271,8 +271,17 @@ if [ "$1" == "encrypt" ]; then
     args+=(--policy-type="plaintext")
   fi
 else
-  if [[ -n "$XT_WITH_SESSION_KEY_ALGORITHM" ]]; then
-    args+=(--rewrap-key-type="$XT_WITH_SESSION_KEY_ALGORITHM")
+  if [[ -n "$XT_WITH_SESSION_ENCRYPTION_MECHANISM" && -n "$XT_WITH_SESSION_KEY_ALGORITHM" && "$XT_WITH_SESSION_ENCRYPTION_MECHANISM" != "$XT_WITH_SESSION_KEY_ALGORITHM" ]]; then
+    echo "Conflicting XT_WITH_SESSION_ENCRYPTION_MECHANISM [$XT_WITH_SESSION_ENCRYPTION_MECHANISM] and XT_WITH_SESSION_KEY_ALGORITHM [$XT_WITH_SESSION_KEY_ALGORITHM]" >&2
+    exit 1
+  fi
+  session_encryption_mechanism="${XT_WITH_SESSION_ENCRYPTION_MECHANISM:-$XT_WITH_SESSION_KEY_ALGORITHM}"
+  if [[ -n "$session_encryption_mechanism" ]]; then
+    if grep -q -- '--session-encryption-mechanism' < <(jar_help decrypt); then
+      args+=(--session-encryption-mechanism="$session_encryption_mechanism")
+    else
+      args+=(--rewrap-key-type="$session_encryption_mechanism")
+    fi
   fi
 fi
 
