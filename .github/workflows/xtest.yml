@@ -1288,7 +1288,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
-          name: bench-server-logs-${{ matrix.sdk }}
+          name: server-logs-bench-${{ matrix.sdk }}
           path: ${{ steps.run-platform.outputs.platform-log-file }}
           if-no-files-found: ignore
 
@@ -1673,7 +1673,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
-          name: zip64-server-logs-${{ matrix.sdk }}
+          name: server-logs-zip64-${{ matrix.sdk }}
           path: ${{ steps.run-platform.outputs.platform-log-file }}
           if-no-files-found: ignore
 
@@ -1965,14 +1965,16 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: failure()
         with:
-          name: sparse-server-logs
+          name: server-logs-sparse-partial-decrypt
           path: ${{ steps.run-platform.outputs.platform-log-file }}
           if-no-files-found: ignore
 
   publish-results:
     runs-on: ubuntu-latest
     needs: xct
-    if: always() && !inputs.bench-only && !inputs.sparse-only # Always try to publish results, even if tests fail
+    # Publish when xct ran to completion (success or failure), but skip on
+    # cancellation or when xct was skipped so we don't clobber the sticky PR comment.
+    if: ${{ always() && !cancelled() && (needs.xct.result == 'success' || needs.xct.result == 'failure') }}
     permissions:
       pull-requests: write # Add comments to PRs
     steps:
@@ -1982,34 +1984,128 @@ jobs:
           XCT_RESULT: ${{ needs.xct.result }}
         with:
           script: |
-            const { owner, repo} = context.repo;
-            const runId = context.runId;
-            const artifacts = await github.rest.actions.listWorkflowRunArtifacts({
-              owner,
-              repo,
-              run_id: runId,
-            })
-            const results = artifacts.data.artifacts.map(({ name, id }) => `[${name}](https://github.com/${owner}/${repo}/actions/runs/${runId}/artifacts/${id})`).join('\n');
-            const xctResult = process.env.XCT_RESULT;
-            const heading = xctResult === 'success' ? 'X-Test Results' : 'X-Test Failure Report';
-            const body = `## ${heading}\n${results}`
-            const issue_number = context.issue?.number ?? context.pull_request?.number;
+            const { owner, repo } = context.repo;
+            const runUrl = `https://github.com/${owner}/${repo}/actions/runs/${context.runId}`;
+            const artifactUrl = (a) => `${runUrl}/artifacts/${a.id}`;
+            // GitHub Actions artifact IDs are sharded and not monotonic across time,
+            // so compare created_at first and use id only as a tiebreaker.
+            const isNewer = (a, b) =>
+              !b || a.created_at > b.created_at || (a.created_at === b.created_at && a.id > b.id);
+
+            const artifacts = await github.paginate(
+              github.rest.actions.listWorkflowRunArtifacts,
+              { owner, repo, run_id: context.runId, per_page: 100 },
+            );
+
+            // Keep only X-Test artifacts (✅/❌ <cell>, audit-logs-<cell>, server-logs-<cell>)
+            // and retain the newest upload per cell across workflow reruns.
+            const cells = new Map();
+            const getCell = (name) => {
+              let entry = cells.get(name);
+              if (!entry) {
+                entry = { name, result: null, logs: {} };
+                cells.set(name, entry);
+              }
+              return entry;
+            };
+
+            for (const a of artifacts) {
+              if (a.expired) continue;
+              const res = /^(✅|❌) (.+)$/.exec(a.name);
+              if (res) {
+                const entry = getCell(res[2]);
+                if (isNewer(a, entry.result?.artifact)) {
+                  entry.result = { status: res[1], artifact: a };
+                }
+                continue;
+              }
+              const log = /^(audit-logs|server-logs)-(.+)$/.exec(a.name);
+              if (log) {
+                const entry = getCell(log[2]);
+                if (isNewer(a, entry.logs[log[1]])) {
+                  entry.logs[log[1]] = a;
+                }
+              }
+            }
+
+            const rows = [...cells.values()].map(({ name, result, logs }) => {
+              // Failure logs uploaded after a passing report mean a rerun failed before
+              // producing a report — supersede the stale ✅ instead of hiding the logs.
+              const supersededPass =
+                result?.status === '✅' &&
+                Object.values(logs).some((a) => a.created_at > result.artifact.created_at);
+              const effective = supersededPass ? null : result;
+              const failed = effective?.status !== '✅';
+
+              const label = effective
+                ? `[${effective.status} ${name}](${artifactUrl(effective.artifact)})`
+                : `❌ ${name}`;
+
+              const logLinks = failed
+                ? ['audit-logs', 'server-logs']
+                    .filter((k) => {
+                      const a = logs[k];
+                      if (!a) return false;
+                      if (supersededPass) return a.created_at > result.artifact.created_at;
+                      return !result || a.created_at >= result.artifact.created_at;
+                    })
+                    .map((k) => `[${k.replace('-', ' ')}](${artifactUrl(logs[k])})`)
+                : [];
+
+              return {
+                failed,
+                name,
+                line: `- ${label}${logLinks.length ? ` (${logLinks.join(' · ')})` : ''}`,
+              };
+            });
+
+            rows.sort((a, b) => Number(b.failed) - Number(a.failed) || a.name.localeCompare(b.name));
+
+            const results = rows.length ? rows.map((r) => r.line).join('\n') : '_No X-Test artifacts uploaded._';
+            const heading = process.env.XCT_RESULT === 'success' ? 'X-Test Results' : 'X-Test Failure Report';
+            const MARKER = '<!-- xtest-results -->';
+            const body = `${MARKER}\n## ${heading}\n\n[View workflow run](${runUrl})\n\n${results}`;
+
+            core.summary.addRaw(body);
+            await core.summary.write();
+
+            const issue_number = context.issue?.number;
             if (!issue_number) {
-              core.summary.addRaw(body);
-              await core.summary.write();
-              console.log("No issue or pull request number found in context; skipping comment.");
+              console.log('No issue or pull request number found in context; skipping comment.');
               return;
             }
+
             try {
-              await github.rest.issues.createComment({ owner, repo, issue_number, body });
+              const comments = await github.paginate(
+                github.rest.issues.listComments,
+                { owner, repo, issue_number, per_page: 100 },
+              );
+              const existing = comments
+                .filter((c) =>
+                  c.user?.login === 'github-actions[bot]' &&
+                  (c.body?.startsWith(MARKER) || /^## X-Test (Results|Failure Report)\n/.test(c.body ?? '')),
+                )
+                .sort((a, b) => a.id - b.id);
+
+              if (existing.length > 0) {
+                const target = existing.pop();
+                await github.rest.issues.updateComment({ owner, repo, comment_id: target.id, body });
+                for (const stale of existing) {
+                  try {
+                    await github.rest.issues.deleteComment({ owner, repo, comment_id: stale.id });
+                  } catch (delErr) {
+                    console.warn(`Failed to delete stale X-Test comment ${stale.id}:`, delErr);
+                  }
+                }
+              } else {
+                await github.rest.issues.createComment({ owner, repo, issue_number, body });
+              }
             } catch (err) {
-              core.summary.addRaw(body);
-              await core.summary.write();
               if (err.status === 403) {
-                console.error("403 when attempting to comment on PR (likely fork)", err);
+                console.error('403 when attempting to comment on PR (likely fork)', err);
                 return;
               }
-              throw err; // Re-throw unexpected errors
+              throw err;
             }
 
   xtest:

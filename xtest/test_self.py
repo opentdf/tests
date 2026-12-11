@@ -9,15 +9,15 @@ from otdfctl import OpentdfCommandLineTool
 
 pytestmark = pytest.mark.harness
 
-otdfctl = OpentdfCommandLineTool()
 
-
-def test_namespaces_list() -> None:
+def test_namespaces_list(otdfctl: OpentdfCommandLineTool) -> None:
     ns = otdfctl.namespace_list()
     assert len(ns) >= 4
 
 
-def test_namespace_create(audit_logs: AuditLogAsserter) -> None:
+def test_namespace_create(
+    otdfctl: OpentdfCommandLineTool, audit_logs: AuditLogAsserter
+) -> None:
     """Test namespace creation and verify audit log."""
     random_ns = "".join(random.choices(string.ascii_lowercase, k=8)) + ".com"
 
@@ -35,7 +35,9 @@ def test_namespace_create(audit_logs: AuditLogAsserter) -> None:
     )
 
 
-def test_attribute_create(audit_logs: AuditLogAsserter) -> None:
+def test_attribute_create(
+    otdfctl: OpentdfCommandLineTool, audit_logs: AuditLogAsserter
+) -> None:
     """Test attribute creation and verify audit logs for namespace and attributes."""
     random_ns = "".join(random.choices(string.ascii_lowercase, k=8)) + ".com"
 
@@ -75,7 +77,9 @@ def test_attribute_create(audit_logs: AuditLogAsserter) -> None:
         )
 
 
-def test_scs_create(audit_logs: AuditLogAsserter) -> None:
+def test_scs_create(
+    otdfctl: OpentdfCommandLineTool, audit_logs: AuditLogAsserter
+) -> None:
     """Test subject condition set creation and verify audit log."""
     c = abac.Condition(
         subject_external_selector_value=".clientId",
