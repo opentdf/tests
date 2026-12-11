@@ -143,6 +143,17 @@ SDK, not just the DPoP cells: they sign full-URL htu, which those platforms
 reject on Connect routes (DSPX-5528). CI starts Keycloak there with
 `KC_FEATURES_DISABLED=dpop` and turns it on only for `test_dpop.py`.
 
+#### Strict DPoP htu
+
+`test_dpop.py`'s htu cases need the main platform started with
+`OPENTDF_SERVER_AUTH_DPOP_HTU_STRICT=true` and
+`OPENTDF_SERVER_AUTH_DPOP_HTU_ORIGINS=http://localhost:8080`, as CI's weekly main
+lane does (or any run with the `dpop-htu-strict` input). They read the origins
+and strict mode from the well-known configuration (`auth.dpop.htu_origins` and
+`auth.dpop.path_only_htu_accepted`, with `dpop.htu_origins` and the platform
+startup log `PLATFORM_LOG_FILE` as fallbacks for older builds), and skip if
+either is missing.
+
 #### Run TDF Tests
 
 ```shell
