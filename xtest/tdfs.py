@@ -224,7 +224,8 @@ feature_type = Literal[
     # Platform: a configured allowlist of public origins for full-URL DPoP
     # `htu` claims, `server.auth.dpop.htu.origins`, plus `htu.strict`, which
     # rejects path-only proofs (opentdf/platform#4326, DSPX-4707). Detected
-    # from the well-known `dpop.htu_origins` key; see
+    # from the well-known `auth.dpop.htu_origins` key (or legacy
+    # `dpop.htu_origins` on service/v0.32.0); see
     # PlatformFeatureSet.dpop_htu_origins for the configured values.
     "dpop_htu_origins",
     "ecwrap",
@@ -580,8 +581,9 @@ class PlatformFeatureSet(BaseModel):
     # `server.auth.dpop.htu.origins` as published in the well-known config:
     # None when the platform predates the setting, [] when it is unset.
     dpop_htu_origins: list[str] | None = None
-    # `server.auth.dpop.htu.strict` (or the deprecated `strict_htu`), from the
-    # startup log. None when the log doesn't say.
+    # `server.auth.dpop.htu.strict` (or the deprecated `strict_htu`), derived
+    # from well-known `auth.dpop.path_only_htu_accepted` when present, falling
+    # back to the startup log. None when neither says.
     dpop_htu_strict: bool | None = None
     features: set[feature_type] = {
         "assertions",
@@ -690,14 +692,30 @@ class PlatformFeatureSet(BaseModel):
                 self.features.update(("dpop", "dpop_bound_tokens"))
             if wk.get("dpop_nonce_required") is True:
                 self.features.add("dpop_nonce_challenge")
-            dpop_block = wk.get("dpop")
+            auth_block = wk.get("auth")
+            dpop_block = (
+                auth_block.get("dpop")
+                if isinstance(auth_block, dict)
+                and isinstance(auth_block.get("dpop"), dict)
+                else wk.get("dpop")
+            )
             origins = (
                 dpop_block.get("htu_origins") if isinstance(dpop_block, dict) else None
             )
             if isinstance(origins, list):
                 self.features.add("dpop_htu_origins")
                 self.dpop_htu_origins = [str(o) for o in origins]
-                self.dpop_htu_strict = _dpop_htu_strict_from_log(_platform_log_path())
+                path_only = (
+                    dpop_block.get("path_only_htu_accepted")
+                    if isinstance(dpop_block, dict)
+                    else None
+                )
+                if isinstance(path_only, bool):
+                    self.dpop_htu_strict = not path_only
+                else:
+                    self.dpop_htu_strict = _dpop_htu_strict_from_log(
+                        _platform_log_path()
+                    )
 
         print(f"PLATFORM_VERSION '{v}' supports [{', '.join(self.features)}]")
         if self.dpop_htu_origins is not None:

@@ -393,14 +393,15 @@ def _require_htu_origins(*, strict: bool = False) -> list[str]:
             subject=subject,
             feature="dpop_htu_origins",
             detail="server.auth.dpop.htu.origins is empty "
-            f"(well-known dpop.htu_origins={pfs.dpop_htu_origins!r})",
+            f"(well-known auth.dpop.htu_origins={pfs.dpop_htu_origins!r})",
         ).skip()
     if strict and not pfs.dpop_htu_strict:
         tdfs.CapabilityGap(
             subject=subject,
             feature="dpop_htu_origins",
-            detail="server.auth.dpop.htu.strict is off, or the platform log has "
-            f"no 'dpop htu matching' line (strict={pfs.dpop_htu_strict!r})",
+            detail="server.auth.dpop.htu.strict is off, or neither well-known "
+            "auth.dpop.path_only_htu_accepted nor the platform log "
+            f"'dpop htu matching' line is present (strict={pfs.dpop_htu_strict!r})",
         ).skip()
     return pfs.dpop_htu_origins
 

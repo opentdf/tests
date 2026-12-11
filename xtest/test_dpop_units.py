@@ -103,15 +103,48 @@ class TestRealmIssuesDPoPTokens:
     ("well_known", "log_lines", "origins", "strict"),
     [
         ({"dpop_signing_alg_values_supported": ["ES256"]}, [], None, None),
-        ({"dpop": {"htu_origins": []}}, [], [], None),
+        ({"auth": {"dpop": {"htu_origins": []}}}, [], [], None),
         (
-            {"dpop": {"htu_origins": ["http://localhost:8080"]}},
+            {
+                "auth": {
+                    "dpop": {
+                        "htu_origins": ["http://localhost:8080"],
+                        "path_only_htu_accepted": False,
+                    }
+                }
+            },
+            [],
+            ["http://localhost:8080"],
+            True,
+        ),
+        (
+            {
+                "auth": {
+                    "dpop": {
+                        "htu_origins": ["http://localhost:8080"],
+                        "path_only_htu_accepted": True,
+                    }
+                }
+            },
+            [{"msg": "dpop htu matching", "strict": True}],
+            ["http://localhost:8080"],
+            False,
+        ),
+        (
+            {"auth": {"dpop": {"htu_origins": ["http://localhost:8080"]}}},
             # watch.sh restarts on a config change; the last startup wins.
             [
                 {"msg": "dpop htu matching", "strict": False},
                 "not json",
                 {"msg": "dpop htu matching", "strict": True},
             ],
+            ["http://localhost:8080"],
+            True,
+        ),
+        # service/v0.32.0 published top-level dpop.htu_origins before auth.dpop.
+        (
+            {"dpop": {"htu_origins": ["http://localhost:8080"]}},
+            [{"msg": "dpop htu matching", "strict": True}],
             ["http://localhost:8080"],
             True,
         ),
