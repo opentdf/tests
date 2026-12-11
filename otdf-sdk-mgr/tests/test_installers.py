@@ -692,3 +692,44 @@ class TestCmdTip:
         assert isinstance(result.exception, SystemExit), result.exception
         assert "names no dist/ directory" in result.output
         mock_checkout.assert_not_called()
+
+
+class TestCmdLts:
+    def test_installs_all_resolved_lts_versions(self):
+        resolved = [
+            {"sdk": "go", "alias": "lts", "sha": "1" * 40, "tag": "v0.27.0"},
+            {"sdk": "go", "alias": "lts", "sha": "2" * 40, "tag": "v0.36.0"},
+        ]
+        with (
+            patch.object(installers, "resolve_all", return_value=resolved) as res,
+            patch.object(installers, "install_release") as inst,
+        ):
+            installers.cmd_lts(["go"])
+        res.assert_called_once_with("go", "lts", None)
+        assert [c.args for c in inst.call_args_list] == [("go", "v0.27.0"), ("go", "v0.36.0")]
+
+    def test_resolve_error_raises_install_error(self):
+        err = [{"sdk": "go", "alias": "lts", "err": "no tags"}]
+        with (
+            patch.object(installers, "resolve_all", return_value=err),
+            pytest.raises(InstallError, match="no tags"),
+        ):
+            installers.cmd_lts(["go"])
+
+    def test_cli_install_lts_platform_installs_all_lines(self):
+        from typer.testing import CliRunner
+
+        from otdf_sdk_mgr.cli_install import install_app
+
+        resolved = [
+            {"sdk": "platform", "alias": "lts", "sha": "1" * 40, "tag": "v0.11.7"},
+            {"sdk": "platform", "alias": "lts", "sha": "2" * 40, "tag": "v0.25.6"},
+        ]
+        with (
+            patch("otdf_sdk_mgr.resolve.resolve_all", return_value=resolved) as res,
+            patch("otdf_sdk_mgr.platform_installer.install_platform_release") as inst,
+        ):
+            result = CliRunner().invoke(install_app, ["lts", "platform"])
+        assert result.exit_code == 0, result.output
+        res.assert_called_once_with("platform", "lts", "service")
+        assert [c.args for c in inst.call_args_list] == [("v0.11.7",), ("v0.25.6",)]

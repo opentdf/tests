@@ -17,7 +17,6 @@ from git import Git
 from otdf_sdk_mgr.checkout import checkout_sdk_branch
 from otdf_sdk_mgr.config import (
     GO_MODULE_PATH_PLATFORM,
-    LTS_VERSIONS,
     SDK_GIT_URLS,
     SDK_MAVEN_COORDS,
     SDK_NPM_PACKAGES,
@@ -28,7 +27,7 @@ from otdf_sdk_mgr.config import (
 )
 from otdf_sdk_mgr.refs import git_ls_remote
 from otdf_sdk_mgr.registry import fetch_json, list_go_versions, list_java_github_releases
-from otdf_sdk_mgr.resolve import is_resolve_success, resolve, strip_tag_infix
+from otdf_sdk_mgr.resolve import is_resolve_success, resolve, resolve_all, strip_tag_infix
 from otdf_sdk_mgr.semver import normalize_version
 
 
@@ -500,14 +499,15 @@ def cmd_stable(sdks: list[str]) -> None:
 
 
 def cmd_lts(sdks: list[str]) -> None:
-    """Install LTS versions for each SDK."""
+    """Install all configured LTS versions for each SDK."""
     for sdk in sdks:
-        version = LTS_VERSIONS.get(sdk)
-        if version is None:
-            print(f"  Warning: No LTS version defined for {sdk}, skipping")
-            continue
-        print(f"Installing LTS {sdk} {version}...")
-        install_release(sdk, version)
+        results = resolve_all(sdk, "lts", SDK_TAG_INFIXES.get(sdk))
+        for res in results:
+            if not is_resolve_success(res):
+                raise InstallError(f"Could not resolve LTS for {sdk}: {res.get('err')}")
+            version = res["tag"]
+            print(f"Installing LTS {sdk} {version}...")
+            install_release(sdk, version)
 
 
 def cmd_tip(sdks: list[str], ref: str = "main") -> None:
