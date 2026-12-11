@@ -3,6 +3,7 @@
 No platform, no SDK: the java goldens stand in for SDK output.
 """
 
+import base64
 import http.client
 import random
 import socket
@@ -13,6 +14,7 @@ import urllib.request
 import zipfile
 from collections.abc import Iterator
 from pathlib import Path
+from typing import TypedDict
 
 import pytest
 
@@ -21,12 +23,19 @@ import zipinspect
 from rangeserve import PAYLOAD_GCM_OVERHEAD as GCM
 from rangeserve import ExtentStore, FullFile, retention_plan, serve
 
+
+class _Layout(TypedDict):
+    payload_start: int
+    plaintext_length: int
+    segment_size: int
+
+
 MiB = 1 << 20
 GOLDEN = Path(__file__).parent / "golden"
 SMALL = GOLDEN / "small-java-4.3.0-e0f8caf.tdf"
 #: Five whole 2 MiB segments, so java appends an empty sixth.
 BIG = GOLDEN / "big-java-4.3.0-e0f8caf.tdf"
-BIG_LAYOUT = {
+BIG_LAYOUT: _Layout = {
     "payload_start": 39,
     "plaintext_length": 10 * MiB,
     "segment_size": 2 * MiB,
@@ -237,13 +246,20 @@ def random_chunks(data: bytes) -> Iterator[bytes]:
         pos += n
 
 
-def test_sink_keeps_plan_and_tail(tmp_path: Path):
+@pytest.mark.parametrize("compress_tail", [True, False], ids=["compressed", "raw"])
+def test_sink_keeps_plan_and_tail(tmp_path: Path, compress_tail: bool):
     data = BIG.read_bytes()
     seg = BIG_LAYOUT["segment_size"]
     kept = retention_plan(
         [(seg - 1, seg + 1), (3 * seg + 1, 3 * seg + 2)], **BIG_LAYOUT
     )
-    sink = rangeserve.SparseSink(tmp_path, kept, tail_ceiling=1 << 16, **BIG_LAYOUT)
+    sink = rangeserve.SparseSink(
+        tmp_path,
+        kept,
+        tail_ceiling=1 << 16,
+        compress_tail=compress_tail,
+        **BIG_LAYOUT,
+    )
     chunks = list(random_chunks(data))
     assert {0, 1} <= {len(c) for c in chunks}
     for c in chunks:
@@ -257,17 +273,120 @@ def test_sink_keeps_plan_and_tail(tmp_path: Path):
     for s, e in [*kept, tail]:
         assert store.read(s, e) == data[s:e]
     # So every other byte is in a data segment the plan dropped.
-    assert store.physical_size == sum(e - s for s, e in [*kept, tail])
+    logical_kept = sum(e - s for s, e in [*kept, tail])
+    assert store.kept_bytes == logical_kept
+    if compress_tail:
+        assert store.physical_size < logical_kept
+    else:
+        assert store.physical_size == logical_kept
+    store.close()
+
+
+def test_compressed_extents_random_reads_and_fallback(tmp_path: Path):
+    rng = random.Random(700)
+    raw_head = rng.randbytes(1024)
+    # Repetitive JSON-like payload spanning multiple compressed blocks.
+    tail = b"".join(
+        f'{{"hash":"{rng.randbytes(16).hex()}","segmentSize":2097152,"encryptedSegmentSize":2097180}},'.encode()
+        for _ in range(8_000)
+    )
+    incompressible = rng.randbytes(32 << 10)
+    tail_off = 10_000
+    incomp_off = tail_off + len(tail) + 5_000
+    total = incomp_off + len(incompressible)
+
+    store = ExtentStore(tmp_path, total)
+    store.add(0, raw_head)
+    store.add_compressed(tail_off, tail, block_size=64 << 10)
+    store.add_compressed(incomp_off, incompressible, block_size=16 << 10)
+
+    assert store.kept_bytes == len(raw_head) + len(tail) + len(incompressible)
+    # Tail shrank significantly; incompressible blocks fell back to raw without growing.
+    compressed_tail_disk = store.physical_size - len(raw_head) - len(incompressible)
+    assert compressed_tail_disk < len(tail) * 0.45
+
+    with serve(store) as (url, _):
+        # Reads inside one block, across block seams, and across the end.
+        for s, e in [
+            (0, len(raw_head)),
+            (tail_off, tail_off + 100),
+            (tail_off + 65_500, tail_off + 65_600),  # straddles 64 KiB block boundary
+            (tail_off + 120_000, tail_off + 270_000),  # spans 3 blocks
+            (tail_off + len(tail) - 25, tail_off + len(tail)),
+            (incomp_off + 100, incomp_off + 20_000),
+        ]:
+            expected = (
+                raw_head[s:e]
+                if s < len(raw_head)
+                else tail[s - tail_off : e - tail_off]
+                if s < incomp_off
+                else incompressible[s - incomp_off : e - incomp_off]
+            )
+            assert get(url, f"bytes={s}-{e - 1}") == (206, expected)
+        # Gaps before and after the compressed tail are still 410 Gone.
+        assert get(url, f"bytes={len(raw_head)}-{len(raw_head) + 10}")[0] == 410
+        assert (
+            get(url, f"bytes={tail_off + len(tail)}-{tail_off + len(tail) + 1}")[0]
+            == 410
+        )
+    store.close()
+
+
+def test_sink_streams_100gib_scale_manifest_compressed(tmp_path: Path):
+    """51,200 segments (~100 GiB worth of manifest) compresses >4x with bounded RAM."""
+    rng = random.Random(5545)
+    seg_size = 16
+    n_segs = 51_200  # 100 GiB / 2 MiB
+    pt_len = n_segs * seg_size
+    segs = [
+        f'{{"hash":"{base64.b64encode(rng.randbytes(16)).decode()}","segmentSize":2097152,"encryptedSegmentSize":2097180}}'
+        for _ in range(n_segs)
+    ]
+    manifest = ('{"segments":[' + ",".join(segs) + "]}").encode()
+    tdf_path = tmp_path / "big_manifest.tdf"
+    with zipfile.ZipFile(tdf_path, "w", zipfile.ZIP_STORED) as z:
+        z.writestr("0.payload", bytes(n_segs * (seg_size + GCM)))
+        z.writestr("0.manifest.json", manifest)
+    tdf = tdf_path.read_bytes()
+
+    start = rangeserve.payload_start(tdf_path)
+    layout: _Layout = {
+        "payload_start": start,
+        "plaintext_length": pt_len,
+        "segment_size": seg_size,
+    }
+    kept = retention_plan([(0, seg_size), (pt_len - seg_size, pt_len)], **layout)
+    store_dir = tmp_path / "store"
+    store_dir.mkdir()
+    sink = rangeserve.SparseSink(
+        store_dir, kept, tail_ceiling=len(manifest) + 65_536, **layout
+    )
+    peak_tail_buf = 0
+    for pos in range(0, len(tdf), 1 << 16):
+        sink.write(tdf[pos : pos + (1 << 16)])
+        peak_tail_buf = max(peak_tail_buf, len(sink._tail_buf))
+    store = sink.close()
+
+    assert peak_tail_buf < rangeserve._ZSTD_BLOCK + (1 << 16)
+    plan_bytes = sum(e - s for s, e in kept)
+    tail_disk = store.physical_size - plan_bytes
+    assert tail_disk < len(manifest) * 0.25, (
+        f"compressed tail {tail_disk} should be <25% of raw manifest {len(manifest)}"
+    )
+    tail_start = rangeserve.data_end(**layout)
+    assert store.read(tail_start, len(tdf)) == tdf[tail_start:]
     store.close()
 
 
 @pytest.mark.parametrize(
-    "wrong",
-    [{"payload_start": 59}, {"segment_size": 4 * MiB}],
+    "layout",
+    [
+        {**BIG_LAYOUT, "payload_start": 59},
+        {**BIG_LAYOUT, "segment_size": 4 * MiB},
+    ],
     ids=["payload_start", "segment_size"],
 )
-def test_sink_refuses_wrong_layout(tmp_path: Path, wrong: dict[str, int]):
-    layout = BIG_LAYOUT | wrong
+def test_sink_refuses_wrong_layout(tmp_path: Path, layout: _Layout):
     kept = retention_plan([], **layout)
     sink = rangeserve.SparseSink(tmp_path, kept, tail_ceiling=0, **layout)
     with pytest.raises(ValueError):
@@ -280,7 +399,11 @@ def test_sink_refuses_tail_over_ceiling(tmp_path: Path):
     with zipfile.ZipFile(tdf, "w", zipfile.ZIP_STORED) as z:
         z.writestr("0.payload", random.Random(5111).randbytes(PT_LEN + 5 * GCM))
         z.writestr("0.manifest.json", "{}" + " " * 200_000)
-    layout = {"payload_start": 39, "plaintext_length": PT_LEN, "segment_size": SEG}
+    layout: _Layout = {
+        "payload_start": 39,
+        "plaintext_length": PT_LEN,
+        "segment_size": SEG,
+    }
     sink = rangeserve.SparseSink(
         tmp_path, plan(start=39), tail_ceiling=1 << 16, **layout
     )
@@ -289,6 +412,51 @@ def test_sink_refuses_tail_over_ceiling(tmp_path: Path):
     with pytest.raises(rangeserve.ManifestTooLarge):
         sink.close()
     assert not (tmp_path / "extents.bin").exists()
+
+
+def test_sink_overflow_edge_cases(tmp_path: Path):
+    tdf = tmp_path / "t.tdf"
+    with zipfile.ZipFile(tdf, "w", zipfile.ZIP_STORED) as z:
+        z.writestr("0.payload", random.Random(5111).randbytes(PT_LEN + 5 * GCM))
+        z.writestr("0.manifest.json", "{}" + " " * 200_000)
+    raw = tdf.read_bytes()
+    tail_len = len(raw) - rangeserve.data_end(
+        payload_start=39, plaintext_length=PT_LEN, segment_size=SEG
+    )
+
+    # Overflow by just 10 bytes: EOCD ring buffer still covers the end cleanly.
+    d1 = tmp_path / "narrow"
+    d1.mkdir()
+    layout: _Layout = {
+        "payload_start": 39,
+        "plaintext_length": PT_LEN,
+        "segment_size": SEG,
+    }
+    sink = rangeserve.SparseSink(
+        d1, plan(start=39), tail_ceiling=tail_len - 10, **layout
+    )
+    for c in random_chunks(raw):
+        sink.write(c)
+    with pytest.raises(rangeserve.ManifestTooLarge):
+        sink.close()
+    assert not (d1 / "extents.bin").exists()
+
+    # Wrong segment_size whose tail also exceeds ceiling still raises ValueError.
+    d2 = tmp_path / "wrong"
+    d2.mkdir()
+    bad_layout: _Layout = {
+        "payload_start": 39,
+        "plaintext_length": PT_LEN,
+        "segment_size": 2 * SEG,
+    }
+    sink2 = rangeserve.SparseSink(
+        d2, retention_plan([], **bad_layout), tail_ceiling=1 << 16, **bad_layout
+    )
+    for c in random_chunks(raw):
+        sink2.write(c)
+    with pytest.raises(ValueError, match="plaintext_length or segment_size is wrong"):
+        sink2.close()
+    assert not (d2 / "extents.bin").exists()
 
 
 def test_sink_refuses_short_stream(tmp_path: Path):

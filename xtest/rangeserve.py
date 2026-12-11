@@ -26,7 +26,9 @@ import sys
 import threading
 import time
 import urllib.parse
+from collections import OrderedDict
 from collections.abc import Callable, Iterator, Sequence
+from compression import zstd
 from contextlib import contextmanager, suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -40,6 +42,14 @@ PAYLOAD_GCM_OVERHEAD = 28
 _CHUNK = 1 << 20
 #: How long ``serve`` waits for handler threads once their sockets are shut.
 _JOIN_TIMEOUT = 10.0
+#: Uncompressed block size for compressed extents in :class:`ExtentStore`.
+#: Large enough for zstd to capture manifest repetition, small enough for fast
+#: random-access reads.
+_ZSTD_BLOCK = 256 << 10
+_ZSTD_LEVEL = 1
+#: Recently decompressed blocks cached per :class:`ExtentStore` (2 MiB max),
+#: so sequential 64 KiB reads from ``ijson`` or NFS decompress each block once.
+_BLOCK_CACHE_SIZE = 8
 
 
 class Dropped(Exception):
@@ -170,11 +180,29 @@ class FullFile:
         return _exactly(os.pread(self._file.fileno(), end - start, start), start, end)
 
 
+class _Extent(NamedTuple):
+    """One stored slice of an :class:`ExtentStore`.
+
+    ``stored`` is ``None`` for raw bytes (``end - start`` bytes at ``physical``)
+    or the byte length of a zstd-compressed block covering ``[start, end)``.
+    """
+
+    start: int
+    end: int
+    physical: int
+    stored: int | None = None
+
+
+def _extent_start(extent: _Extent) -> int:
+    return extent.start
+
+
 class ExtentStore:
     """Kept extents of a large logical file, packed into one small data file.
 
     Not a sparse file: ext4 caps a file at 16 TiB, and the 50 TiB tier must
-    not depend on the filesystem. Disk use is the kept bytes, nothing more.
+    not depend on the filesystem. Extents may be stored raw (for incompressible
+    ciphertext) or as seekable zstd blocks (for the manifest tail).
     """
 
     def __init__(self, directory: Path, logical_length: int):
@@ -182,61 +210,135 @@ class ExtentStore:
         self.data_path = directory / "extents.bin"
         # x: a second store here would otherwise truncate this one's bytes.
         self._data = self.data_path.open("x+b")
-        # Sorted, non-overlapping (logical_start, logical_end, physical_start).
-        self._index: list[tuple[int, int, int]] = []
+        # Sorted, non-overlapping extents.
+        self._index: list[_Extent] = []
+        self._cache_lock = threading.Lock()
+        self._block_cache: OrderedDict[tuple[int, int], bytes] = OrderedDict()
 
     def close(self) -> None:
+        with self._cache_lock:
+            self._block_cache.clear()
         self._data.close()
 
     @property
     def physical_size(self) -> int:
         return self.data_path.stat().st_size
 
-    def add(self, offset: int, data: bytes | memoryview) -> None:
-        end = offset + len(data)
-        if not data:
-            return
+    @property
+    def kept_bytes(self) -> int:
+        """Total logical bytes retained across all extents (before compression)."""
+        return sum(e.end - e.start for e in self._index)
+
+    def _insert(
+        self,
+        offset: int,
+        length: int,
+        payload: bytes | memoryview,
+        *,
+        stored: int | None,
+    ) -> None:
+        end = offset + length
         if offset < 0 or end > self.length:
             raise ValueError(f"extent {offset}-{end} is outside 0-{self.length}")
-        i = bisect.bisect(self._index, (offset,))
-        if (i > 0 and self._index[i - 1][1] > offset) or (
-            i < len(self._index) and self._index[i][0] < end
+        i = bisect.bisect_left(self._index, offset, key=_extent_start)
+        if (i > 0 and self._index[i - 1].end > offset) or (
+            i < len(self._index) and self._index[i].start < end
         ):
             raise ValueError(f"extent {offset}-{end} overlaps one already kept")
         physical = self._data.seek(0, os.SEEK_END)
-        self._data.write(data)
+        self._data.write(payload)
         self._data.flush()
         prev = self._index[i - 1] if i else None
-        # Streaming writes arrive as many contiguous chunks; keep one entry.
-        if prev and prev[1] == offset and prev[2] + (prev[1] - prev[0]) == physical:
-            self._index[i - 1] = (prev[0], end, prev[2])
+        # Streaming raw writes arrive as many contiguous chunks; keep one entry.
+        if (
+            stored is None
+            and prev is not None
+            and prev.stored is None
+            and prev.end == offset
+            and prev.physical + (prev.end - prev.start) == physical
+        ):
+            self._index[i - 1] = _Extent(prev.start, end, prev.physical)
         else:
-            self._index.insert(i, (offset, end, physical))
+            self._index.insert(i, _Extent(offset, end, physical, stored))
 
-    def _pieces(self, start: int, end: int) -> Iterator[tuple[int, int]]:
-        """Yield ``(physical_offset, n)`` covering ``[start, end)``, or raise."""
-        i = bisect.bisect(self._index, (start, float("inf"))) - 1
+    def add(self, offset: int, data: bytes | memoryview) -> None:
+        if not data:
+            return
+        self._insert(offset, len(data), data, stored=None)
+
+    def add_compressed(
+        self,
+        offset: int,
+        data: bytes | memoryview,
+        *,
+        block_size: int = _ZSTD_BLOCK,
+    ) -> None:
+        """Keep ``data`` as independent zstd blocks for bounded-memory random reads.
+
+        Any block that does not shrink under zstd is stored raw instead, so
+        ``physical_size`` never exceeds :attr:`kept_bytes`.
+        """
+        if block_size <= 0:
+            raise ValueError(f"block_size must be positive, got {block_size}")
+        if not data:
+            return
+        view = memoryview(data)
+        for pos in range(0, len(view), block_size):
+            blk = view[pos : pos + block_size]
+            compressed = zstd.compress(blk, level=_ZSTD_LEVEL)
+            if len(compressed) < len(blk):
+                self._insert(offset + pos, len(blk), compressed, stored=len(compressed))
+            else:
+                self._insert(offset + pos, len(blk), blk, stored=None)
+
+    def _pieces(self, start: int, end: int) -> Iterator[tuple[_Extent, int, int]]:
+        """Yield ``(extent, rel_offset, n)`` covering ``[start, end)``, or raise."""
+        i = bisect.bisect_right(self._index, start, key=_extent_start) - 1
         pos = start
         while pos < end:
             if (
                 i < 0
                 or i >= len(self._index)
-                or not (self._index[i][0] <= pos < self._index[i][1])
+                or not (self._index[i].start <= pos < self._index[i].end)
             ):
                 raise Dropped(f"bytes {pos}-{end} were not kept", pos)
-            lstart, lend, physical = self._index[i]
-            n = min(lend, end) - pos
-            yield physical + pos - lstart, n
+            ext = self._index[i]
+            n = min(ext.end, end) - pos
+            yield ext, pos - ext.start, n
             pos += n
             i += 1
 
     def check(self, start: int, end: int) -> None:
         list(self._pieces(start, end))
 
+    def _read_block(self, fd: int, physical: int, stored: int) -> bytes:
+        key = (physical, stored)
+        with self._cache_lock:
+            cached = self._block_cache.get(key)
+            if cached is not None:
+                self._block_cache.move_to_end(key)
+                return cached
+        raw = zstd.decompress(
+            _exactly(os.pread(fd, stored, physical), physical, physical + stored)
+        )
+        with self._cache_lock:
+            self._block_cache[key] = raw
+            self._block_cache.move_to_end(key)
+            while len(self._block_cache) > _BLOCK_CACHE_SIZE:
+                self._block_cache.popitem(last=False)
+        return raw
+
     def read(self, start: int, end: int) -> bytes:
         fd = self._data.fileno()
-        data = b"".join(os.pread(fd, n, p) for p, n in self._pieces(start, end))
-        return _exactly(data, start, end)
+        parts: list[bytes] = []
+        for ext, rel, n in self._pieces(start, end):
+            if ext.stored is None:
+                parts.append(os.pread(fd, n, ext.physical + rel))
+            else:
+                parts.append(
+                    self._read_block(fd, ext.physical, ext.stored)[rel : rel + n]
+                )
+        return _exactly(b"".join(parts), start, end)
 
 
 def _exactly(data: bytes, start: int, end: int) -> bytes:
@@ -323,11 +425,12 @@ class SparseSink:
     ``write`` the TDF in order, in chunks of any size, then ``close`` to get
     the :class:`ExtentStore`, or ``abort`` to discard it. The tail is
     everything from :func:`data_end` on: java's empty last segment if any,
-    the manifest entry, central directory and end records. Its length is not
-    known until the stream ends, so the last ``tail_ceiling`` bytes are held
-    in memory. A tail longer than that raises :class:`ManifestTooLarge`
-    rather than silently keeping part of it; at 50 TiB with 2 MiB segments
-    the manifest alone is about 2.6 GB, so size the ceiling to the run.
+    the manifest entry, central directory and end records. Because
+    :func:`data_end` is known up front, tail bytes stream directly into the
+    store in bounded memory (as 256 KiB zstd blocks by default, cutting
+    manifest disk use ~4-5x while keeping random-access reads fast). A tail
+    longer than ``tail_ceiling`` raises :class:`ManifestTooLarge` rather than
+    silently keeping part of it.
 
     ``payload_start``, ``plaintext_length`` and ``segment_size`` are the
     layout ``plan`` was made for. ``payload_start`` is checked against the
@@ -346,6 +449,7 @@ class SparseSink:
         payload_start: int,
         plaintext_length: int,
         segment_size: int,
+        compress_tail: bool = True,
     ):
         self._plan = merge(plan)
         if not self._plan or self._plan[0][0] > 0 or self._plan[0][1] < payload_start:
@@ -356,12 +460,24 @@ class SparseSink:
             plaintext_length=plaintext_length,
             segment_size=segment_size,
         )
+        if self._plan[-1][1] > self._data_end:
+            raise ValueError(
+                f"planned extent {self._plan[-1]} runs past data_end {self._data_end}"
+            )
         # read_central_directory reads this much from the end, whatever the ceiling.
         self._ceiling = max(tail_ceiling, zipinspect.MAX_EOCD_SEARCH)
+        self._compress_tail = compress_tail
         self._next = 0  # first plan extent not yet fully written
         self._pos = 0
         self._head: bytearray | None = bytearray()  # until it has been checked
-        self._tail = bytearray()
+        self._tail_pos = self._data_end
+        self._tail_buf = bytearray()
+        self._tail_overflowed = False
+        # Rolling 64 KiB window for read_central_directory when the tail is
+        # shorter than MAX_EOCD_SEARCH or exceeds tail_ceiling.
+        self._eocd_start = max(0, self._data_end - zipinspect.MAX_EOCD_SEARCH)
+        self._eocd = bytearray()
+        self._eocd_pos = 0
         self._store = ExtentStore(directory, 2**63)  # length unknown until close
         self._done = False
 
@@ -383,9 +499,53 @@ class SparseSink:
                 break
             i += 1
         self._next = i
+        if end > self._eocd_start:
+            e_lo = max(start, self._eocd_start)
+            self._append_eocd(view[e_lo - start : end - start])
+        if end > self._data_end:
+            t_lo = max(start, self._data_end)
+            tail_chunk = view[t_lo - start : end - start]
+            if self._tail_overflowed or end - self._data_end > self._ceiling:
+                self._tail_overflowed = True
+                self._tail_buf.clear()
+            elif self._compress_tail:
+                self._tail_buf += tail_chunk
+                self._flush_tail_blocks()
+            else:
+                self._store.add(t_lo, tail_chunk)
+                self._tail_pos = end
         self._pos = end
-        self._tail += data
-        del self._tail[: -self._ceiling]
+
+    def _append_eocd(self, data: memoryview) -> None:
+        cap = zipinspect.MAX_EOCD_SEARCH
+        if len(data) >= cap:
+            self._eocd[:] = data[-cap:]
+            self._eocd_pos = 0
+            return
+        if len(self._eocd) < cap:
+            n = min(len(data), cap - len(self._eocd))
+            self._eocd.extend(data[:n])
+            data = data[n:]
+        if data:
+            first = min(len(data), cap - self._eocd_pos)
+            self._eocd[self._eocd_pos : self._eocd_pos + first] = data[:first]
+            self._eocd[: len(data) - first] = data[first:]
+            self._eocd_pos = (self._eocd_pos + len(data)) % cap
+
+    def _flush_tail_blocks(self, *, final: bool = False) -> None:
+        pos = 0
+        n = len(self._tail_buf)
+        with memoryview(self._tail_buf) as buf:
+            while n - pos >= _ZSTD_BLOCK:
+                self._store.add_compressed(self._tail_pos, buf[pos : pos + _ZSTD_BLOCK])
+                self._tail_pos += _ZSTD_BLOCK
+                pos += _ZSTD_BLOCK
+            if final and pos < n:
+                self._store.add_compressed(self._tail_pos, buf[pos:n])
+                self._tail_pos += n - pos
+                pos = n
+        if pos:
+            del self._tail_buf[:pos]
 
     def _check_head(self) -> None:
         assert self._head is not None
@@ -421,7 +581,8 @@ class SparseSink:
         if self._done:
             return
         self._done = True
-        self._tail = bytearray()
+        self._tail_buf = bytearray()
+        self._eocd = bytearray()
         self._store.close()
         if unlink:
             self._store.data_path.unlink(missing_ok=True)
@@ -434,12 +595,24 @@ class SparseSink:
             raise ValueError(
                 f"stream ended at {total}, before planned extent {self._plan[-1]}"
             )
-        base = total - len(self._tail)
-        cd = zipinspect.read_central_directory(TailView(self._tail, total), total)
+        if total < self._data_end:
+            raise ValueError(
+                f"stream ended at {total}, before payload end {self._data_end}"
+            )
+        if not self._tail_overflowed:
+            self._flush_tail_blocks(final=True)
+        self._store.length = total
+        if (
+            not self._tail_overflowed
+            and total - self._data_end >= zipinspect.MAX_EOCD_SEARCH
+        ):
+            cd_source: zipinspect.Seekable = SourceReader(self._store)
+        else:
+            cd_source = TailView(self._eocd, total, ring_start=self._eocd_pos)
+        cd = zipinspect.read_central_directory(cd_source, total)
         payload = next((e for e in cd.entries if e.name == "0.payload"), None)
         if payload is None:
             raise zipinspect.MalformedZipError("no 0.payload entry")
-        self._store.length = total
         at = payload.local_header_offset
         assert at < self.payload_start, "the payload's local header is in the head"
         _, start = zipinspect.read_local_file_header(SourceReader(self._store), at)
@@ -450,13 +623,13 @@ class SparseSink:
                 f"0.payload ends at {self.tail_start}, but its last data segment "
                 f"at {self._data_end}: plaintext_length or segment_size is wrong"
             )
-        if self._data_end < base:
+        if self._tail_overflowed:
             raise ManifestTooLarge(
-                f"the tail starts at {self._data_end}, but only bytes from {base} "
-                "were buffered; raise tail_ceiling"
+                f"the tail is {total - self._data_end} bytes, over tail_ceiling "
+                f"{self._ceiling}; raise tail_ceiling"
             )
-        self._store.add(self._data_end, memoryview(self._tail)[self._data_end - base :])
-        self._tail = bytearray()
+        self._tail_buf = bytearray()
+        self._eocd = bytearray()
         return self._store
 
 

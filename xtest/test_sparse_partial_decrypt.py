@@ -151,10 +151,11 @@ def _encrypt(
             plaintext,
             route=probe.encrypt.route,
             scratch=root,
-            # The tail lands at close, after the last sample; asserted below.
+            # Compressed tail blocks stream to extents.bin as they arrive;
+            # test_sparse_encrypt asserts the tighter manifest-sized bound below.
             budget=sh.Budget(
                 timeout_s=cfg.timeout_s,
-                max_scratch_bytes=plan_bytes + DISK_OVERHEAD,
+                max_scratch_bytes=plan_bytes + tail_ceiling + DISK_OVERHEAD,
             ),
             downstream=sink,
             tail_ceiling=tail_ceiling,
