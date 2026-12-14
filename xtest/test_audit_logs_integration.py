@@ -73,6 +73,7 @@ class TestRewrapAudit:
             container="ztdf",
             attr_values=attribute_default_rsa.value_fqns,
         )
+        policy_uuid = tdfs.manifest(ct_file).encryptionInformation.policy_object.uuid
 
         mark = audit_logs.mark("before_decrypt")
         rt_file = tmp_dir / f"rewrap-success-{encrypt_sdk}-{decrypt_sdk}.untdf"
@@ -80,7 +81,9 @@ class TestRewrapAudit:
         assert filecmp.cmp(pt_file, rt_file)
 
         # Verify rewrap success was logged with structured assertion
-        events = audit_logs.assert_rewrap_success(min_count=1, since_mark=mark)
+        events = audit_logs.assert_rewrap_success(
+            policy_uuid=policy_uuid, min_count=1, since_mark=mark
+        )
 
         # Verify event fields
         assert len(events) >= 1
@@ -88,7 +91,7 @@ class TestRewrapAudit:
         assert event.action_result == "success"
         assert event.action_type == "rewrap"
         assert event.object_type == "key_object"
-        assert event.object_id is not None  # Policy UUID
+        assert event.object_id == policy_uuid
         assert event.client_platform == "kas"
         # eventMetaData fields
         assert event.key_id is not None or event.algorithm is not None
@@ -123,6 +126,7 @@ class TestRewrapAudit:
             container="ztdf",
             attr_values=attribute_single_kas_grant.value_fqns,
         )
+        policy_uuid = tdfs.manifest(ct_file).encryptionInformation.policy_object.uuid
 
         mark = audit_logs.mark("before_decrypt")
         rt_file = tmp_dir / f"rewrap-access-{encrypt_sdk}-{decrypt_sdk}.untdf"
@@ -133,6 +137,7 @@ class TestRewrapAudit:
 
         # Verify rewrap success with attribute FQNs
         events = audit_logs.assert_rewrap_success(
+            policy_uuid=policy_uuid,
             attr_fqns=attribute_single_kas_grant.value_fqns,
             min_count=1,
             since_mark=mark,
@@ -186,7 +191,10 @@ class TestRewrapAudit:
         assert filecmp.cmp(pt_file, rt_file)
 
         # For AND policy, should have 2 rewrap success events (one per KAS)
-        events = audit_logs.assert_rewrap_success(min_count=2, since_mark=mark)
+        policy_uuid = manifest.encryptionInformation.policy_object.uuid
+        events = audit_logs.assert_rewrap_success(
+            policy_uuid=policy_uuid, min_count=2, since_mark=mark
+        )
         assert len(events) >= 2
 
 
@@ -317,6 +325,7 @@ class TestDecisionAudit:
             container="ztdf",
             attr_values=attribute_single_kas_grant.value_fqns,
         )
+        policy_uuid = tdfs.manifest(ct_file).encryptionInformation.policy_object.uuid
 
         mark = audit_logs.mark("before_decision_decrypt")
         rt_file = tmp_dir / f"decision-success-{encrypt_sdk}-{decrypt_sdk}.untdf"
@@ -325,7 +334,9 @@ class TestDecisionAudit:
 
         # Verify both rewrap and decision were logged
         # Note: Decision events may be v1 or v2 depending on platform version
-        audit_logs.assert_rewrap_success(min_count=1, since_mark=mark)
+        audit_logs.assert_rewrap_success(
+            policy_uuid=policy_uuid, min_count=1, since_mark=mark
+        )
 
         # Try to find decision audit logs (may be v1 or v2 format)
         # Using the basic assert_contains since decision format varies
@@ -362,8 +373,9 @@ class TestEdgeCases:
     ):
         """Verify audit logs written even when decrypt fails due to tampering.
 
-        When a TDF is tampered with and decrypt fails, the rewrap error
-        should still be audited.
+        When a TDF's policy binding is tampered with and decrypt fails, KAS
+        (service >= v0.29.0) audits the rejection as a rewrap failure with
+        suspected_tamper=True and failure_reason="policy_binding_mismatch".
         """
         if not in_focus & {encrypt_sdk, decrypt_sdk}:
             pytest.skip("Not in focus")
@@ -379,17 +391,28 @@ class TestEdgeCases:
             container="ztdf",
             attr_values=attribute_default_rsa.value_fqns,
         )
+        policy_uuid = tdfs.manifest(ct_file).encryptionInformation.policy_object.uuid
 
-        # Tamper with the policy binding
+        # Tamper with the policy binding while keeping valid base64 (and hex
+        # length/alphabet for legacy Base64(hex(HMAC)) writers) so SDKs send the
+        # request to KAS and KAS rejects it as policy_binding_mismatch.
+        def tamper_b64_digest(b64_value: str) -> str:
+            raw = base64.b64decode(b64_value)
+            if not raw:
+                return base64.b64encode(b"tampered").decode()
+            if len(raw) == 64 and all(c in b"0123456789abcdefABCDEF" for c in raw):
+                flipped = b"1" if raw[0:1] == b"0" else b"0"
+                return base64.b64encode(flipped + raw[1:]).decode()
+            return base64.b64encode(bytes([raw[0] ^ 0xFF]) + raw[1:]).decode()
+
         def tamper_policy_binding(manifest: tdfs.Manifest) -> tdfs.Manifest:
             pb = manifest.encryptionInformation.keyAccess[0].policyBinding
             if isinstance(pb, tdfs.PolicyBinding):
-                h = pb.hash
-                altered = base64.b64encode(b"tampered" + base64.b64decode(h)[:8])
-                pb.hash = str(altered)
+                pb.hash = tamper_b64_digest(pb.hash)
             else:
-                altered = base64.b64encode(b"tampered" + base64.b64decode(pb)[:8])
-                manifest.encryptionInformation.keyAccess[0].policyBinding = str(altered)
+                manifest.encryptionInformation.keyAccess[
+                    0
+                ].policyBinding = tamper_b64_digest(pb)
             return manifest
 
         tampered_file = tdfs.update_manifest(
@@ -405,13 +428,19 @@ class TestEdgeCases:
         except subprocess.CalledProcessError:
             pass  # Expected
 
-        # Verify rewrap error was audited. Only this part is expected to fail
-        # (opentdf/tests#709): the decrypt rejection above must stay blocking.
-        try:
-            audit_logs.assert_rewrap_error(min_count=1, since_mark=mark)
-        except AssertionError:
-            pytest.xfail("no rewrap error audit event; see opentdf/tests#709")
-        pytest.fail("rewrap error now audited: drop the xfail (opentdf/tests#709)")
+        # Decrypt rejection above stays blocking on every platform version;
+        # KAO policy-binding failure auditing was added in service v0.29.0
+        # (opentdf/platform#4205).
+        pfs.skip_if_unsupported("rewrap-failure-audit")
+
+        events = audit_logs.assert_rewrap_failure(
+            claimed_policy_uuid=policy_uuid,
+            failure_reason="policy_binding_mismatch",
+            suspected_tamper=True,
+            min_count=1,
+            since_mark=mark,
+        )
+        assert events[0].policy_verified is False
 
     @pytest.mark.slow
     def test_audit_under_sequential_load(
@@ -445,6 +474,7 @@ class TestEdgeCases:
             container="ztdf",
             attr_values=attribute_default_rsa.value_fqns,
         )
+        policy_uuid = tdfs.manifest(ct_file).encryptionInformation.policy_object.uuid
 
         mark = audit_logs.mark("before_load_test")
 
@@ -456,6 +486,7 @@ class TestEdgeCases:
 
         # Verify we got audit events for all decrypts
         events = audit_logs.assert_rewrap_success(
+            policy_uuid=policy_uuid,
             min_count=num_decrypts,
             since_mark=mark,
             timeout=10.0,
