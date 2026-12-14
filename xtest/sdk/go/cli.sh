@@ -314,6 +314,11 @@ elif [ "$1" == "decrypt" ]; then
   fi
   if [ "$XT_WITH_VERIFY_ASSERTIONS" == 'false' ]; then
     args+=(--no-verify-assertions)
+  elif [ "$XT_WITH_VERIFY_ASSERTIONS" == 'true' ]; then
+    # Older CLI versions without this flag already verify by default.
+    if "${cmd[@]}" help decrypt | grep -q -- '--no-verify-assertions'; then
+      args+=(--no-verify-assertions=false)
+    fi
   fi
   if [ -n "$XT_WITH_KAS_ALLOW_LIST" ]; then
     args+=(--kas-allowlist "$XT_WITH_KAS_ALLOW_LIST")

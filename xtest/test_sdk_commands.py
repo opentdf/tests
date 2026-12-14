@@ -11,6 +11,9 @@ No platform and no real SDK -- the builders only need ``cli.sh`` to exist, so
 these run against a stub tree in ``tmp_path``.
 """
 
+import os
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -85,12 +88,16 @@ class TestDecryptCommand:
         )
         assert env["XT_WITH_ASSERTION_VERIFICATION_KEYS"] == "{keys}"
 
-    def test_verify_assertions_only_set_when_disabled(self, sdk: tdfs.SDK):
-        _, on = sdk.decrypt_command(Path("in.tdf"), Path("out.txt"))
+    def test_verify_assertions_is_tristate(self, sdk: tdfs.SDK):
+        _, default = sdk.decrypt_command(Path("in.tdf"), Path("out.txt"))
+        _, on = sdk.decrypt_command(
+            Path("in.tdf"), Path("out.txt"), verify_assertions=True
+        )
         _, off = sdk.decrypt_command(
             Path("in.tdf"), Path("out.txt"), verify_assertions=False
         )
-        assert "XT_WITH_VERIFY_ASSERTIONS" not in on
+        assert "XT_WITH_VERIFY_ASSERTIONS" not in default
+        assert on["XT_WITH_VERIFY_ASSERTIONS"] == "true"
         assert off["XT_WITH_VERIFY_ASSERTIONS"] == "false"
 
     def test_session_key_algorithm(self, sdk: tdfs.SDK):
@@ -108,6 +115,54 @@ class TestDecryptCommand:
         )
         assert env["XT_WITH_KAS_ALLOWLIST"] == "http://localhost:8080"
         assert env["XT_WITH_IGNORE_KAS_ALLOWLIST"] == "true"
+
+
+@pytest.mark.parametrize(
+    ("requested", "has_flag", "expected"),
+    [
+        (None, True, None),
+        ("true", True, "--no-verify-assertions=false"),
+        ("true", False, None),  # Older CLIs already verified by default.
+        ("false", True, "--no-verify-assertions"),
+    ],
+)
+def test_go_wrapper_assertion_verification(
+    tmp_path: Path, requested: str | None, has_flag: bool, expected: str | None
+):
+    root = tmp_path / "xtest"
+    root.mkdir()
+    (root / "pyproject.toml").write_text('name = "xtest"\n')
+    (root / "test.env").write_text(
+        "PLATFORMURL=localhost\nCLIENTID=id\nCLIENTSECRET=secret\n"
+    )
+    sdk_dir = root / "sdk" / "go" / "dist" / "main"
+    sdk_dir.mkdir(parents=True)
+    wrapper = sdk_dir / "cli.sh"
+    shutil.copy(Path(__file__).parent / "sdk" / "go" / "cli.sh", wrapper)
+    binary = sdk_dir / "otdfctl"
+    binary.write_text(
+        '#!/bin/sh\nif [ "$1" = help ]; then\n'
+        '  [ "$HAS_FLAG" = yes ] && echo --no-verify-assertions\n'
+        '  exit 0\nfi\nprintf "%s\\n" "$@"\n'
+    )
+    binary.chmod(0o755)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("XT_WITH_")}
+    env["HAS_FLAG"] = "yes" if has_flag else "no"
+    if requested is not None:
+        env["XT_WITH_VERIFY_ASSERTIONS"] = requested
+    result = subprocess.run(
+        ["bash", str(wrapper), "decrypt", "in.tdf", "out.txt", "ztdf"],
+        env=env,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    flags = [
+        arg
+        for arg in result.stdout.splitlines()
+        if arg.startswith("--no-verify-assertions")
+    ]
+    assert flags == ([expected] if expected else [])
 
 
 class TestDeterminism:
