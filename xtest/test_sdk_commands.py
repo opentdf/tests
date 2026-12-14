@@ -298,31 +298,17 @@ class TestCliShimSessionEncryptionMechanism:
             != 0
         )
 
-    @pytest.mark.parametrize(
-        ("supports_new_flag", "expected_arg"),
-        [
-            (True, "--session-encryption-mechanism=rsa:4096"),
-            (False, "--rewrap-key-type=rsa:4096"),
-        ],
-    )
-    def test_java_shim_routes_flag_and_delegates_supports(
-        self, tmp_path: Path, supports_new_flag: bool, expected_arg: str
-    ):
+    def test_java_shim_routes_flag_per_jar_and_delegates_supports(self, tmp_path: Path):
         cli_sh, dist_dir = _setup_shim_workspace(tmp_path, "java")
-        (dist_dir / "cmdline.jar").write_bytes(b"fake-jar")
         args_file = tmp_path / "java-args.txt"
-        help_flag = (
-            "--session-encryption-mechanism"
-            if supports_new_flag
-            else "--rewrap-key-type"
-        )
         fake_bin = tmp_path / "bin"
         _write_executable(
             fake_bin / "java",
             "#!/usr/bin/env bash\n"
+            'jar="$2"\n'
             "shift 2\n"  # drop -jar <jar>
             'if [[ "$1" == "help" && "$2" == "decrypt" ]]; then\n'
-            f"  echo 'kas-allowlist {help_flag}'\n"
+            '  cat "$jar"\n'
             "  exit 0\n"
             "fi\n"
             'if [[ "$1" == "help" ]]; then\n'
@@ -341,14 +327,24 @@ class TestCliShimSessionEncryptionMechanism:
         env["TMPDIR"] = str(tmp_path)
         env["XT_WITH_SESSION_ENCRYPTION_MECHANISM"] = "rsa:4096"
 
-        res = subprocess.run(
-            [str(cli_sh), "decrypt", "in.tdf", str(tmp_path / "out.txt"), "ztdf"],
-            env=env,
-            capture_output=True,
-            text=True,
-        )
-        assert res.returncode == 0, res.stderr
-        assert expected_arg in args_file.read_text().splitlines()
+        legacy_dir = dist_dir.parent / "legacy"
+        shutil.copytree(dist_dir, legacy_dir)
+        for install, flag in (
+            (dist_dir, "--session-encryption-mechanism"),
+            (legacy_dir, "--rewrap-key-type"),
+        ):
+            jar = install / "cmdline.jar"
+            jar.write_text(f"kas-allowlist {flag}\n")
+            os.utime(jar, (1700000000, 1700000000))  # same mtime and shared TMPDIR
+            res = subprocess.run(
+                [str(install / "cli.sh"), "decrypt", "in.tdf", "out.txt", "ztdf"],
+                cwd=tmp_path,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            assert res.returncode == 0, res.stderr
+            assert f"{flag}=rsa:4096" in args_file.read_text().splitlines()
 
         for feat in (
             "session-key-mlkem",

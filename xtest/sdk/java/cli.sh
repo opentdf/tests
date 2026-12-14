@@ -56,7 +56,7 @@ fi
 
 # Cache `java -jar cmdline.jar help [...]` output to avoid paying JVM startup
 # (typically 150-500ms) for the capability probes on every encrypt/decrypt.
-# Keyed by the jar's mtime so a reinstall invalidates the cache. stderr is
+# Keyed by jar path and mtime so installs with matching timestamps stay separate. stderr is
 # discarded to keep JVM warnings (reflective-access, agent notices) out of logs.
 jar_help() {
   local jar="$SCRIPT_DIR/cmdline.jar"
@@ -64,9 +64,11 @@ jar_help() {
   mtime=$(stat -c %Y "$jar" 2>/dev/null || stat -f %m "$jar" 2>/dev/null || echo 0)
   local key
   key=$(printf '%s' "$*" | tr -c 'a-zA-Z0-9' '_')
+  local jar_id
+  jar_id=$(printf '%s' "$jar" | cksum | awk '{print $1}')
   local uid
   uid=$(id -u 2>/dev/null || echo default)
-  local cache="${TMPDIR:-/tmp}/xtest-java-help-${uid}-${mtime}-${key}"
+  local cache="${TMPDIR:-/tmp}/xtest-java-help-${uid}-${jar_id}-${mtime}-${key}"
   if [[ ! -f "$cache" ]]; then
     # Write to a process-unique temp file, then rename: concurrent xdist
     # workers see either no cache or the complete file, never a partial read.
