@@ -72,18 +72,20 @@ def lts(
         typer.Argument(help="SDKs to install (default: all)"),
     ] = None,
 ) -> None:
-    """Install LTS versions for each SDK."""
-    from otdf_sdk_mgr.config import LTS_VERSIONS
+    """Install all configured LTS versions for each SDK."""
+    from otdf_sdk_mgr.config import SDK_TAG_INFIXES
     from otdf_sdk_mgr.installers import InstallError, cmd_lts
     from otdf_sdk_mgr.platform_installer import install_platform_release
+    from otdf_sdk_mgr.resolve import is_resolve_success, resolve_all
 
     want_platform, sdk_targets = _split_platform(sdks or ALL_SDKS)
     if want_platform:
-        version = LTS_VERSIONS.get("platform")
-        if version is None:
-            typer.echo("Error: no LTS version defined for platform", err=True)
-            raise typer.Exit(1)
-        _install_platform_or_exit(install_platform_release, version)
+        results = resolve_all("platform", "lts", SDK_TAG_INFIXES.get("platform"))
+        for res in results:
+            if not is_resolve_success(res):
+                typer.echo(f"Error: {res.get('err')}", err=True)
+                raise typer.Exit(1)
+            _install_platform_or_exit(install_platform_release, res["tag"])
     if sdk_targets:
         try:
             cmd_lts(sdk_targets)

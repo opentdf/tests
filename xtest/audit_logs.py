@@ -457,6 +457,28 @@ class ParsedAuditEvent:
         return self.event_metadata.get("policyBinding")
 
     @property
+    def claimed_policy_uuid(self) -> str | None:
+        """Get the unverified policy UUID recorded on failed rewrap metadata."""
+        return self.event_metadata.get("claimed_policy_uuid")
+
+    @property
+    def failure_reason(self) -> str | None:
+        """Get the failure reason recorded on non-success rewrap metadata."""
+        return self.event_metadata.get("failure_reason")
+
+    @property
+    def suspected_tamper(self) -> bool | None:
+        """Get the suspected_tamper flag from rewrap event metadata."""
+        val = self.event_metadata.get("suspected_tamper")
+        return val if isinstance(val, bool) else None
+
+    @property
+    def policy_verified(self) -> bool | None:
+        """Get the policy_verified flag from rewrap event metadata."""
+        val = self.event_metadata.get("policy_verified")
+        return val if isinstance(val, bool) else None
+
+    @property
     def cancellation_error(self) -> str | None:
         """Get the cancellation error if event was cancelled."""
         return self.event_metadata.get("cancellation_error")
@@ -475,20 +497,26 @@ class ParsedAuditEvent:
         self,
         result: str | None = None,
         policy_uuid: str | None = None,
+        claimed_policy_uuid: str | None = None,
         key_id: str | None = None,
         algorithm: str | None = None,
         session_key_type: str | None = None,
         attr_fqns: list[str] | None = None,
+        failure_reason: str | None = None,
+        suspected_tamper: bool | None = None,
     ) -> bool:
         """Check if this event matches rewrap criteria.
 
         Args:
             result: Expected action result (success, failure, error, cancel)
-            policy_uuid: Expected policy UUID (object ID)
+            policy_uuid: Expected verified policy UUID (object ID)
+            claimed_policy_uuid: Expected unverified policy UUID from metadata
             key_id: Expected key ID from metadata
             algorithm: Expected algorithm from metadata
             session_key_type: Expected client session-key type from metadata
             attr_fqns: Expected attribute FQNs (all must be present)
+            failure_reason: Expected failure_reason from metadata
+            suspected_tamper: Expected suspected_tamper flag from metadata
 
         Returns:
             True if event matches all specified criteria
@@ -499,11 +527,23 @@ class ParsedAuditEvent:
             return False
         if policy_uuid is not None and self.object_id != policy_uuid:
             return False
+        if (
+            claimed_policy_uuid is not None
+            and self.claimed_policy_uuid != claimed_policy_uuid
+        ):
+            return False
         if key_id is not None and self.key_id != key_id:
             return False
         if algorithm is not None and self.algorithm != algorithm:
             return False
         if session_key_type is not None and self.session_key_type != session_key_type:
+            return False
+        if failure_reason is not None and self.failure_reason != failure_reason:
+            return False
+        if (
+            suspected_tamper is not None
+            and self.suspected_tamper is not suspected_tamper
+        ):
             return False
         if attr_fqns is not None:
             event_attrs = set(self.object_attrs)
@@ -1266,10 +1306,13 @@ class AuditLogAsserter:
         self,
         result: Literal["success", "failure", "error", "cancel"],
         policy_uuid: str | None = None,
+        claimed_policy_uuid: str | None = None,
         key_id: str | None = None,
         algorithm: str | None = None,
         session_key_type: str | None = None,
         attr_fqns: list[str] | None = None,
+        failure_reason: str | None = None,
+        suspected_tamper: bool | None = None,
         min_count: int = 1,
         since_mark: str | None = None,
         timeout: float = 20.0,
@@ -1279,17 +1322,23 @@ class AuditLogAsserter:
         Looks for audit log entries with:
         - msg='rewrap'
         - action.result=<result>
-        - Optionally matching policy_uuid, key_id, algorithm, session_key_type, attr_fqns
+        - Optionally matching policy_uuid, claimed_policy_uuid, key_id,
+          algorithm, session_key_type, attr_fqns, failure_reason,
+          suspected_tamper
 
         Args:
             result: Expected action result ('success', 'failure', 'error', 'cancel')
-            policy_uuid: Expected policy UUID (object.id)
+            policy_uuid: Expected verified policy UUID (object.id)
+            claimed_policy_uuid: Expected unverified policy UUID from
+                eventMetaData.claimed_policy_uuid
             key_id: Expected key ID from eventMetaData.keyID
             algorithm: Expected algorithm from eventMetaData.algorithm
             session_key_type: Expected client session-key type from
                 eventMetaData.sessionKeyType (e.g. "mlkem:768") -- the
                 client's ephemeral rewrap key, not the KAO wrap algorithm
             attr_fqns: Expected attribute FQNs (all must be present)
+            failure_reason: Expected failure_reason from eventMetaData
+            suspected_tamper: Expected suspected_tamper flag from eventMetaData
             min_count: Minimum number of matching entries (default: 1)
             since_mark: Only check logs since marked timestamp
             timeout: Maximum time to wait in seconds (default: 20.0)
@@ -1322,10 +1371,13 @@ class AuditLogAsserter:
                 if event and event.matches_rewrap(
                     result=result,
                     policy_uuid=policy_uuid,
+                    claimed_policy_uuid=claimed_policy_uuid,
                     key_id=key_id,
                     algorithm=algorithm,
                     session_key_type=session_key_type,
                     attr_fqns=attr_fqns,
+                    failure_reason=failure_reason,
+                    suspected_tamper=suspected_tamper,
                 ):
                     matching.append(event)
 
@@ -1346,6 +1398,8 @@ class AuditLogAsserter:
         criteria = [f"result={result}"]
         if policy_uuid:
             criteria.append(f"policy_uuid={policy_uuid}")
+        if claimed_policy_uuid:
+            criteria.append(f"claimed_policy_uuid={claimed_policy_uuid}")
         if key_id:
             criteria.append(f"key_id={key_id}")
         if algorithm:
@@ -1354,6 +1408,10 @@ class AuditLogAsserter:
             criteria.append(f"session_key_type={session_key_type}")
         if attr_fqns:
             criteria.append(f"attr_fqns={attr_fqns}")
+        if failure_reason:
+            criteria.append(f"failure_reason={failure_reason}")
+        if suspected_tamper is not None:
+            criteria.append(f"suspected_tamper={suspected_tamper}")
 
         self._raise_assertion_error(
             f"Expected at least {min_count} rewrap audit event(s) matching "
@@ -1395,10 +1453,13 @@ class AuditLogAsserter:
     def assert_rewrap_failure(
         self,
         policy_uuid: str | None = None,
+        claimed_policy_uuid: str | None = None,
         key_id: str | None = None,
         algorithm: str | None = None,
         session_key_type: str | None = None,
         attr_fqns: list[str] | None = None,
+        failure_reason: str | None = None,
+        suspected_tamper: bool | None = None,
         min_count: int = 1,
         since_mark: str | None = None,
         timeout: float = 20.0,
@@ -1411,10 +1472,13 @@ class AuditLogAsserter:
         return self.assert_rewrap(
             result="failure",
             policy_uuid=policy_uuid,
+            claimed_policy_uuid=claimed_policy_uuid,
             key_id=key_id,
             algorithm=algorithm,
             session_key_type=session_key_type,
             attr_fqns=attr_fqns,
+            failure_reason=failure_reason,
+            suspected_tamper=suspected_tamper,
             min_count=min_count,
             since_mark=since_mark,
             timeout=timeout,

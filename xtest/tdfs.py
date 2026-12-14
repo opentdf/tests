@@ -146,6 +146,10 @@ feature_type = Literal[
     # Platform: rewrap audit events record the parsed client session-key type
     # as eventMetaData.sessionKeyType (opentdf/platform#3814, service v0.29.0).
     "audit-session-key-type",
+    # Platform: KAS audits KAO integrity/policy-binding failures as
+    # action.result="failure" with failure_reason, suspected_tamper, and
+    # claimed_policy_uuid (opentdf/platform#4205, service v0.29.0).
+    "rewrap-failure-audit",
     "autoconfigure",
     "better-messages-2024",
     "bulk_rewrap",
@@ -300,7 +304,7 @@ ALL_FEATURES: frozenset[feature_type] = frozenset(get_args(feature_type))
 #: to honour them, so forcing either side alone is a reasonable thing to ask for.
 #: Only add a name here when no ``sdk/*/cli.sh`` has a ``supports`` case for it.
 PLATFORM_ONLY_FEATURES: frozenset[feature_type] = frozenset(
-    {"audit-session-key-type", "kas_uri_from_kao"}
+    {"audit-session-key-type", "kas_uri_from_kao", "rewrap-failure-audit"}
 )
 
 SDK_FORCEABLE_FEATURES = ALL_FEATURES - PLATFORM_ONLY_FEATURES
@@ -447,10 +451,12 @@ class PlatformFeatureSet(BaseModel):
         if self.semver >= (0, 10, 0):
             self.features.add("audit_logging")
 
-        # Both added by opentdf/platform#3814, released in service v0.29.0.
+        # Added in service v0.29.0: sessionKeyType metadata (opentdf/platform#3814)
+        # and complete KAO failure/tamper audit coverage (opentdf/platform#4205).
         session_key_fix = self.semver >= (0, 29, 0)
         if session_key_fix:
             self.features.add("audit-session-key-type")
+            self.features.add("rewrap-failure-audit")
 
         # Included in service v0.11.0, (Golang SDK v0.10.0, Web-SDK v0.5.0, Java SDK n/a)
         if self.semver >= (0, 11, 0):

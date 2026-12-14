@@ -719,6 +719,92 @@ class TestAuditLogAsserterEnhanced:
                 timeout=0.05,
             )
 
+    def test_assert_rewrap_failure_filters_tamper_metadata(
+        self, tmp_path: Path
+    ) -> None:
+        """Test assert_rewrap_failure scopes by claimed_policy_uuid and tamper fields."""
+        collector = AuditLogCollector(
+            platform_dir=tmp_path, services=["kas", "kas-alpha"]
+        )
+        collector.start_time = datetime.now()
+        now = datetime.now()
+
+        # Unrelated worker error event on another KAS instance
+        unrelated_error = json.dumps(
+            {
+                "time": "2024-01-15T10:30:00Z",
+                "level": "AUDIT",
+                "msg": "rewrap",
+                "audit": {
+                    "object": {
+                        "type": "key_object",
+                        "id": "other-worker-policy-uuid",
+                        "attributes": {"attrs": [], "assertions": []},
+                    },
+                    "action": {"type": "rewrap", "result": "error"},
+                    "actor": {"id": "actor-other", "attributes": []},
+                    "eventMetaData": {"keyID": "r1"},
+                    "clientInfo": {"platform": "kas"},
+                    "requestId": "req-other",
+                },
+            }
+        )
+        # Tampered policy-binding failure for the target TDF
+        tamper_failure = json.dumps(
+            {
+                "time": "2024-01-15T10:30:01Z",
+                "level": "AUDIT",
+                "msg": "rewrap",
+                "audit": {
+                    "object": {
+                        "type": "key_object",
+                        "id": "policy",
+                        "attributes": {"attrs": [], "assertions": []},
+                    },
+                    "action": {"type": "rewrap", "result": "failure"},
+                    "actor": {"id": "actor-1", "attributes": []},
+                    "eventMetaData": {
+                        "keyID": "r1",
+                        "claimed_policy_uuid": "tampered-policy-uuid",
+                        "failure_reason": "policy_binding_mismatch",
+                        "suspected_tamper": True,
+                        "policy_verified": False,
+                    },
+                    "clientInfo": {"platform": "kas"},
+                    "requestId": "req-tamper",
+                },
+            }
+        )
+        collector._buffer.append(LogEntry(now, unrelated_error, "kas-alpha"))
+        collector._buffer.append(LogEntry(now, tamper_failure, "kas"))
+
+        asserter = AuditLogAsserter(collector)
+
+        events = asserter.assert_rewrap_failure(
+            claimed_policy_uuid="tampered-policy-uuid",
+            failure_reason="policy_binding_mismatch",
+            suspected_tamper=True,
+            min_count=1,
+            timeout=0.1,
+        )
+        assert len(events) == 1
+        assert events[0].claimed_policy_uuid == "tampered-policy-uuid"
+        assert events[0].failure_reason == "policy_binding_mismatch"
+        assert events[0].suspected_tamper is True
+        assert events[0].policy_verified is False
+
+        with pytest.raises(
+            AssertionError,
+            match="claimed_policy_uuid=different-policy-uuid.*failure_reason=policy_binding_mismatch.*suspected_tamper=True",
+        ):
+            asserter.assert_rewrap_failure(
+                claimed_policy_uuid="different-policy-uuid",
+                failure_reason="policy_binding_mismatch",
+                suspected_tamper=True,
+                min_count=1,
+                timeout=0.05,
+            )
+
 
 class TestClockSkewEstimation:
     """Tests for clock skew estimation between test machine and services."""

@@ -335,6 +335,21 @@ def test_secpmlkem_5_roundtrip(
     assert filecmp.cmp(pt_file, rt_file)
 
 
+def _mlkem_roundtrip_session_alg(
+    pfs: tdfs.PlatformFeatureSet, decrypt_sdk: tdfs.SDK
+) -> str:
+    """Return rsa:2048 when KAS predates ML-KEM session keys (v0.19..v0.28).
+
+    web-sdk#1161 defaults mlkem-wrapped KAOs to an ML-KEM session key, while
+    KAS gained mechanism-mlkem (v0.19.0) before session-key-mlkem (v0.29.0).
+    """
+    if "session-key-mlkem" not in pfs.features and decrypt_sdk.supports(
+        "session-key-mlkem"
+    ):
+        return "rsa:2048"
+    return ""
+
+
 def test_mlkem_768_roundtrip(
     attribute_with_mlkem_768_key: tuple[Attribute, list[str]],
     key_mlkem_768: KasKey,
@@ -383,7 +398,12 @@ def test_mlkem_768_roundtrip(
     )
 
     rt_file = encrypted_tdf.rt_file(ct_file, decrypt_sdk)
-    decrypt_sdk.decrypt(ct_file, rt_file, "ztdf")
+    decrypt_sdk.decrypt(
+        ct_file,
+        rt_file,
+        "ztdf",
+        session_key_algorithm=_mlkem_roundtrip_session_alg(pfs, decrypt_sdk),
+    )
     assert filecmp.cmp(pt_file, rt_file)
 
 
@@ -500,5 +520,10 @@ def test_mlkem_1024_roundtrip(
     )
 
     rt_file = encrypted_tdf.rt_file(ct_file, decrypt_sdk)
-    decrypt_sdk.decrypt(ct_file, rt_file, "ztdf")
+    decrypt_sdk.decrypt(
+        ct_file,
+        rt_file,
+        "ztdf",
+        session_key_algorithm=_mlkem_roundtrip_session_alg(pfs, decrypt_sdk),
+    )
     assert filecmp.cmp(pt_file, rt_file)

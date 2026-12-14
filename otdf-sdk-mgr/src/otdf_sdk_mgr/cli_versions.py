@@ -121,7 +121,7 @@ def resolve_versions(
     from otdf_sdk_mgr.resolve import (
         is_resolve_success,
         lookup_additional_options,
-        resolve,
+        resolve_all,
     )
 
     if sdk not in SDK_GIT_URLS:
@@ -132,14 +132,14 @@ def resolve_versions(
     results: list[ResolveResult] = []
     shas: set[str] = set()
     for version in tags:
-        v = resolve(sdk, version, infix)
-        if is_resolve_success(v):
-            env = lookup_additional_options(sdk, v["tag"])
-            if env:
-                v["env"] = env
-            if v["sha"] in shas:
-                continue
-            shas.add(v["sha"])
-        results.append(v)
+        for v in resolve_all(sdk, version, infix):
+            if is_resolve_success(v):
+                env = lookup_additional_options(sdk, v["tag"])
+                if env:
+                    v["env"] = env
+                if v["sha"] in shas:
+                    continue
+                shas.add(v["sha"])
+            results.append(v)
 
     print(json.dumps(results))

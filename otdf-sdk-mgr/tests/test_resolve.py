@@ -12,6 +12,7 @@ from otdf_sdk_mgr.resolve import (
     is_resolve_error,
     is_resolve_success,
     resolve,
+    resolve_all,
     strip_tag_infix,
 )
 
@@ -300,22 +301,140 @@ class TestResolveVersionTags:
         assert is_resolve_success(result)
         assert result["tag"] == "v0.3.5-beta.1"
 
-    def test_lts_resolves_to_config_version(self):
-        from otdf_sdk_mgr.config import LTS_VERSIONS
-
-        lts_ver = LTS_VERSIONS["go"]
+    def test_minor_line_picks_highest_stable_patch(self):
         ls = make_ls_remote(
-            (SHA40, f"refs/tags/v{lts_ver}"),
+            ("1" * 40, "refs/tags/service/v0.25.2"),
+            ("2" * 40, "refs/tags/service/v0.25.10"),
+            ("3" * 40, "refs/tags/service/v0.25.6"),
+            ("4" * 40, "refs/tags/service/v0.25.11-rc.1"),
+            ("5" * 40, "refs/tags/service/v0.26.0"),
         )
         with patch_git(ls):
-            result = resolve("go", "lts", None)
+            result = resolve("platform", "0.25.x", "service")
         assert is_resolve_success(result)
-        assert result["tag"] in [lts_ver, f"v{lts_ver}"]
+        assert result["tag"] == "v0.25.10"
+        assert result["sha"] == "2" * 40
+        assert result.get("release") == "service/v0.25.10"
+
+    def test_minor_line_accepts_v_prefix(self):
+        ls = make_ls_remote(("1" * 40, "refs/tags/service/v0.11.7"))
+        with patch_git(ls):
+            result = resolve("platform", "v0.11.x", "service")
+        assert is_resolve_success(result)
+        assert result["tag"] == "v0.11.7"
+
+    def test_minor_line_missing_returns_error(self):
+        ls = make_ls_remote(("1" * 40, "refs/tags/service/v0.26.0"))
+        with patch_git(ls):
+            result = resolve("platform", "0.25.x", "service")
+        assert is_resolve_error(result)
+
+    def test_lts_single_line_resolves_via_resolve(self):
+        ls = make_ls_remote(
+            ("1" * 40, "refs/tags/v0.18.0"),
+            ("2" * 40, "refs/tags/v0.18.2"),
+            ("3" * 40, "refs/tags/v0.19.0"),
+        )
+        with patch_git(ls):
+            result = resolve("java", "lts", None)
+        assert is_resolve_success(result)
+        assert result["alias"] == "lts"
+        assert result["tag"] == "v0.18.2"
+        assert result["sha"] == "2" * 40
+
+    def test_lts_multi_line_resolve_direct_returns_error(self):
+        result = resolve("platform", "lts", "service")
+        assert is_resolve_error(result)
+        assert "resolve_all()" in result["err"]
 
     def test_lts_unknown_sdk_raises(self):
-        # SDK not in SDK_GIT_URLS → KeyError, caught → ResolveError
+        # SDK not in SDK_GIT_URLS → ResolveError
         result = resolve("unknownsdk", "lts", None)
         assert is_resolve_error(result)
+
+
+class TestResolveAll:
+    def test_platform_lts_expands_all_supported_lines(self):
+        ls = make_ls_remote(
+            ("1" * 40, "refs/tags/service/v0.11.6"),
+            ("2" * 40, "refs/tags/service/v0.11.7"),
+            ("3" * 40, "refs/tags/service/v0.25.5"),
+            ("4" * 40, "refs/tags/service/v0.25.6"),
+            ("5" * 40, "refs/tags/service/v0.32.0"),
+        )
+        with patch_git(ls):
+            results = resolve_all("platform", "lts", "service")
+        assert len(results) == 2
+        assert all(is_resolve_success(r) for r in results)
+        assert [r["tag"] for r in results if is_resolve_success(r)] == ["v0.11.7", "v0.25.6"]
+        assert [r["sha"] for r in results if is_resolve_success(r)] == ["2" * 40, "4" * 40]
+        assert [r["alias"] for r in results] == ["lts", "lts"]
+
+    def test_go_lts_spans_archive_and_monorepo(self):
+        platform_tags = make_ls_remote(
+            ("1" * 40, "refs/tags/otdfctl/v0.27.0"),
+            ("2" * 40, "refs/tags/otdfctl/v0.36.0"),
+            ("3" * 40, "refs/tags/otdfctl/v0.36.2"),
+        )
+        archive_tags = make_ls_remote(
+            ("1" * 40, "refs/tags/v0.27.0"),
+        )
+        mock_git = MagicMock()
+        # 0.27.x hits platform (pre-0.31.0 -> falls back to archive), 0.36.x hits platform only
+        mock_git.ls_remote.side_effect = [platform_tags, archive_tags, platform_tags]
+        with patch("otdf_sdk_mgr.resolve.Git", return_value=mock_git):
+            results = resolve_all("go", "lts", None)
+        assert len(results) == 2
+        first, second = results
+        assert is_resolve_success(first) and is_resolve_success(second)
+        assert first["tag"] == "v0.27.0"
+        assert first.get("source") == "otdfctl"
+        assert first["alias"] == "lts"
+        assert second["tag"] == "v0.36.2"
+        assert second.get("source") == "platform"
+        assert second["alias"] == "lts"
+
+    def test_js_lts_skips_npm_for_minor_line_and_keeps_exact_pin(self):
+        ls = make_ls_remote(
+            ("1" * 40, "refs/tags/sdk/v0.4.0"),
+            ("2" * 40, "refs/tags/sdk-v0.4.1"),
+            ("3" * 40, "refs/tags/sdk-v0.22.0"),
+            ("4" * 40, "refs/tags/sdk-v0.22.3"),
+        )
+        npm_404 = urllib.error.HTTPError("https://registry.npmjs.org/x", 404, "", MagicMock(), None)
+        with (
+            patch_git(ls),
+            patch("otdf_sdk_mgr.registry.fetch_json", side_effect=npm_404),
+        ):
+            results = resolve_all("js", "lts", "sdk")
+        assert len(results) == 2
+        assert all(is_resolve_success(r) for r in results)
+        assert [r["tag"] for r in results if is_resolve_success(r)] == ["v0.4.0", "v0.22.3"]
+        assert [r["alias"] for r in results] == ["lts", "lts"]
+
+    def test_non_lts_wraps_single_result(self):
+        ls = make_ls_remote((SHA40, "refs/tags/service/v0.32.0"))
+        with patch_git(ls):
+            results = resolve_all("platform", "latest", "service")
+        assert len(results) == 1
+        assert is_resolve_success(results[0])
+        assert results[0]["tag"] == "v0.32.0"
+
+    def test_cli_versions_resolve_flattens_and_deduplicates(self, capsys):
+        import json
+
+        from otdf_sdk_mgr.cli_versions import resolve_versions
+
+        ls = make_ls_remote(
+            ("1" * 40, "refs/tags/service/v0.11.7"),
+            ("2" * 40, "refs/tags/service/v0.25.6"),
+            ("3" * 40, "refs/tags/service/v0.32.0"),
+        )
+        with patch_git(ls):
+            resolve_versions("platform", ["latest", "lts", "v0.25.6"])
+        out = json.loads(capsys.readouterr().out)
+        assert [row["tag"] for row in out] == ["v0.32.0", "v0.11.7", "v0.25.6"]
+        assert [row["alias"] for row in out] == ["latest", "lts", "lts"]
 
 
 # ---------------------------------------------------------------------------
@@ -415,7 +534,7 @@ class TestResolveGo:
         assert result["tag"] == "v0.24.0"
         assert result.get("source") == "otdfctl"
 
-    @pytest.mark.parametrize("version", ["v0.24.0", "otdfctl/v0.24.0", "lts"])
+    @pytest.mark.parametrize("version", ["v0.24.0", "otdfctl/v0.24.0", "0.24.x"])
     def test_mirrored_old_platform_tag_uses_archive(self, version):
         platform_tags = make_ls_remote((SHA40, "refs/tags/otdfctl/v0.24.0"))
         archive_tags = make_ls_remote((SHA40, "refs/tags/v0.24.0"))

@@ -89,11 +89,20 @@ def go_module_for_tag(tag: str) -> str:
     return GO_MODULE_PATH_PLATFORM
 
 
-LTS_VERSIONS: dict[str, str] = {
-    "go": "0.24.0",
-    "java": "0.9.0",
-    "js": "0.4.0",
-    "platform": "0.9.0",
+# Active LTS minor release lines tracked for skew testing — the latest patch on
+# each minor line built into a DSP bundle currently in the support window:
+#   - DSP 2.0.6 (data-security-platform release/v2.7):
+#       platform service 0.11.x, otdfctl 0.27.x, web-sdk 0.4.0 (exact: sdk-v0.4.1
+#       was tagged without publishing @opentdf/sdk or @opentdf/ctl to npm)
+#   - DSP 2.0.7 (data-security-platform release/v2.8):
+#       platform service 0.25.x, otdfctl 0.36.x, web-sdk 0.22.x, java-sdk 0.18.x
+# Each entry is a minor-line selector ("X.Y.x") resolved to its newest stable
+# patch tag, or an exact semver string.
+LTS_VERSIONS: dict[str, tuple[str, ...]] = {
+    "go": ("0.27.x", "0.36.x"),
+    "java": ("0.18.x",),
+    "js": ("0.4.0", "0.22.x"),
+    "platform": ("0.11.x", "0.25.x"),
 }
 
 # Java SDK version -> compatible platform protocol branch
