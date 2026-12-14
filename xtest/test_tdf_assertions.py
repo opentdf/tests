@@ -395,7 +395,9 @@ def test_tdf_with_altered_assertion_statement(
     )
     rt_file = encrypted_tdf.rt_file(b_file, decrypt_sdk)
     try:
-        decrypt_sdk.decrypt(b_file, rt_file, "ztdf", expect_error=True)
+        decrypt_sdk.decrypt(
+            b_file, rt_file, "ztdf", verify_assertions=True, expect_error=True
+        )
         assert False, "decrypt succeeded unexpectedly"
     except subprocess.CalledProcessError as exc:
         assert_tamper_error(exc, "assertion", decrypt_sdk)

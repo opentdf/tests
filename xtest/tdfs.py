@@ -950,7 +950,7 @@ class SDK:
         rt_file: Path,
         container: container_type = "ztdf",
         assert_keys: str = "",
-        verify_assertions: bool = True,
+        verify_assertions: bool | None = None,
         kasallowlist: str = "",
         ignore_kas_allowlist: bool = False,
         session_key_algorithm: str = "",
@@ -965,6 +965,9 @@ class SDK:
         ``ct_file`` may be an http(s) URL (feature ``http_range_source``).
         ``plaintext_range`` is ``(offset, length)``; a length of None means to
         the end (feature ``partial_decrypt``).
+
+        ``verify_assertions`` leaves the SDK default unchanged when omitted;
+        True explicitly requests verification and False disables it.
         """
         c = [
             self.path,
@@ -979,8 +982,8 @@ class SDK:
             local_env |= {"XT_WITH_ASSERTION_VERIFICATION_KEYS": assert_keys}
         if session_key_algorithm:
             local_env |= {"XT_WITH_SESSION_KEY_ALGORITHM": session_key_algorithm}
-        if not verify_assertions:
-            local_env |= {"XT_WITH_VERIFY_ASSERTIONS": "false"}
+        if verify_assertions is not None:
+            local_env |= {"XT_WITH_VERIFY_ASSERTIONS": str(verify_assertions).lower()}
         if kasallowlist:
             local_env |= {"XT_WITH_KAS_ALLOWLIST": kasallowlist}
         if ignore_kas_allowlist:
@@ -997,7 +1000,7 @@ class SDK:
         rt_file: Path,
         container: container_type = "ztdf",
         assert_keys: str = "",
-        verify_assertions: bool = True,
+        verify_assertions: bool | None = None,
         expect_error: bool = False,
         kasallowlist: str = "",
         ignore_kas_allowlist: bool = False,
