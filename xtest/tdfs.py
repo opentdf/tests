@@ -964,9 +964,10 @@ class SDK:
         verify_assertions: bool = True,
         kasallowlist: str = "",
         ignore_kas_allowlist: bool = False,
-        session_encryption_mechanism: str = "",
         session_key_algorithm: str = "",
         plaintext_range: tuple[int, int | None] | None = None,
+        *,
+        session_encryption_mechanism: str = "",
     ) -> tuple[list[str], dict[str, str]]:
         """Build the argv and CLI-specific env vars for a decrypt invocation.
 
@@ -1005,7 +1006,9 @@ class SDK:
         if assert_keys:
             local_env |= {"XT_WITH_ASSERTION_VERIFICATION_KEYS": assert_keys}
         if mechanism:
-            local_env |= {"XT_WITH_SESSION_ENCRYPTION_MECHANISM": mechanism}
+            local_env["XT_WITH_SESSION_ENCRYPTION_MECHANISM"] = mechanism
+            # Already-installed dist shims may still read only the legacy name.
+            local_env["XT_WITH_SESSION_KEY_ALGORITHM"] = mechanism
         if not verify_assertions:
             local_env |= {"XT_WITH_VERIFY_ASSERTIONS": "false"}
         if kasallowlist:
@@ -1028,9 +1031,10 @@ class SDK:
         expect_error: bool = False,
         kasallowlist: str = "",
         ignore_kas_allowlist: bool = False,
-        session_encryption_mechanism: str = "",
         session_key_algorithm: str = "",
         plaintext_range: tuple[int, int | None] | None = None,
+        *,
+        session_encryption_mechanism: str = "",
     ):
         c, local_env = self.decrypt_command(
             ct_file,

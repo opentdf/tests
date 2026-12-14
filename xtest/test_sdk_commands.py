@@ -26,7 +26,7 @@ pytestmark = pytest.mark.units
 
 @pytest.fixture
 def sdk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tdfs.SDK:
-    """An SDK pointing at a stub ``cli.sh`` that is never executed."""
+    """An SDK pointing at a stub ``cli.sh`` in a temporary dist tree."""
     cli = tmp_path / "sdk" / "go" / "dist" / "main" / "cli.sh"
     cli.parent.mkdir(parents=True)
     cli.write_text("#!/bin/sh\nexit 0\n")
@@ -102,7 +102,21 @@ class TestDecryptCommand:
             Path("in.tdf"), Path("out.txt"), session_encryption_mechanism="mlkem:1024"
         )
         assert env["XT_WITH_SESSION_ENCRYPTION_MECHANISM"] == "mlkem:1024"
-        assert "XT_WITH_SESSION_KEY_ALGORITHM" not in env
+        assert env["XT_WITH_SESSION_KEY_ALGORITHM"] == "mlkem:1024"
+
+    def test_legacy_positional_decrypt_with_installed_shim(self, sdk: tdfs.SDK):
+        _write_executable(
+            Path(sdk.path),
+            '#!/bin/sh\nprintf "%s %s" "$XT_WITH_SESSION_KEY_ALGORITHM" '
+            '"$XT_WITH_PLAINTEXT_RANGE" > "$3"\n',
+        )
+        ct, rt = Path("in.tdf"), Path("out.txt")
+        _, env = sdk.decrypt_command(
+            ct, rt, "ztdf", "", True, "", False, "mlkem:768", (0, 64)
+        )
+        assert env["XT_WITH_PLAINTEXT_RANGE"] == "0:64"
+        sdk.decrypt(ct, rt, "ztdf", "", True, False, "", False, "mlkem:768", (0, 64))
+        assert rt.read_text() == "mlkem:768 0:64"
 
     def test_session_key_algorithm_alias(self, sdk: tdfs.SDK):
         _, env = sdk.decrypt_command(
