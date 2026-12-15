@@ -17,7 +17,8 @@
 #  XT_WITH_ATTRIBUTES [string] - Attributes to be used for encryption
 #  XT_WITH_MIME_TYPE [string] - MIME type for the encrypted file
 #  XT_WITH_TARGET_MODE [string] - Target spec mode for the encrypted file
-#  XT_WITH_SESSION_KEY_ALGORITHM [string] - Rewrap session key algorithm for decryption (e.g. mlkem:768)
+#  XT_WITH_SESSION_ENCRYPTION_MECHANISM [string] - Rewrap session encryption mechanism for decryption (e.g. mlkem:1024, rsa:4096)
+#  XT_WITH_SESSION_KEY_ALGORITHM [string] - Deprecated alias for XT_WITH_SESSION_ENCRYPTION_MECHANISM
 #  XT_WITH_PLAINTEXT_RANGE [string] - <offset>:<length> plaintext bytes to decrypt; empty length means to the end
 #  XT_CLI_LOG [string] - File to append diagnostics to, such as the SDK command line (default: stderr)
 #
@@ -55,7 +56,7 @@ fi
 
 # Cache `java -jar cmdline.jar help [...]` output to avoid paying JVM startup
 # (typically 150-500ms) for the capability probes on every encrypt/decrypt.
-# Keyed by the jar's mtime so a reinstall invalidates the cache. stderr is
+# Keyed by jar path and mtime so installs with matching timestamps stay separate. stderr is
 # discarded to keep JVM warnings (reflective-access, agent notices) out of logs.
 jar_help() {
   local jar="$SCRIPT_DIR/cmdline.jar"
@@ -63,9 +64,11 @@ jar_help() {
   mtime=$(stat -c %Y "$jar" 2>/dev/null || stat -f %m "$jar" 2>/dev/null || echo 0)
   local key
   key=$(printf '%s' "$*" | tr -c 'a-zA-Z0-9' '_')
+  local jar_id
+  jar_id=$(printf '%s' "$jar" | cksum | awk '{print $1}')
   local uid
   uid=$(id -u 2>/dev/null || echo default)
-  local cache="${TMPDIR:-/tmp}/xtest-java-help-${uid}-${mtime}-${key}"
+  local cache="${TMPDIR:-/tmp}/xtest-java-help-${uid}-${jar_id}-${mtime}-${key}"
   if [[ ! -f "$cache" ]]; then
     # Write to a process-unique temp file, then rename: concurrent xdist
     # workers see either no cache or the complete file, never a partial read.
@@ -176,14 +179,13 @@ if [ "$1" == "supports" ]; then
       java -jar "$SCRIPT_DIR"/cmdline.jar help encrypt | grep -i "mlkem:768"
       exit $?
       ;;
-    session-key-mlkem)
-      # --rewrap-key-type has long accepted "mlkem:768" as a value (its choices
-      # come from the same KeyType enum used for KAS-managed-key mechanisms),
-      # so grepping --help for it would false-positive on builds that predate
-      # KASClient actually decapsulating an ML-KEM rewrap response. Use the
-      # explicit `supports` subcommand instead, which is a hardcoded,
-      # source-controlled feature list scoped to this exact capability.
-      java -jar "$SCRIPT_DIR"/cmdline.jar supports session-key-mlkem
+    session-key-mlkem | session-encryption-mechanism-default-mlkem | session-key-rsa4096)
+      # --session-encryption-mechanism / --rewrap-key-type share the KeyType
+      # enum used for KAS-managed-key mechanisms, so grepping --help would
+      # false-positive on builds that predate KASClient supporting the
+      # capability. Use the explicit `supports` subcommand instead, which is a
+      # source-controlled feature list scoped to these exact capabilities.
+      java -jar "$SCRIPT_DIR"/cmdline.jar supports "$2"
       exit $?
       ;;
     mechanism-rsa-4096 | mechanism-ec-curves-384-521)
@@ -271,8 +273,17 @@ if [ "$1" == "encrypt" ]; then
     args+=(--policy-type="plaintext")
   fi
 else
-  if [[ -n "$XT_WITH_SESSION_KEY_ALGORITHM" ]]; then
-    args+=(--rewrap-key-type="$XT_WITH_SESSION_KEY_ALGORITHM")
+  if [[ -n "$XT_WITH_SESSION_ENCRYPTION_MECHANISM" && -n "$XT_WITH_SESSION_KEY_ALGORITHM" && "$XT_WITH_SESSION_ENCRYPTION_MECHANISM" != "$XT_WITH_SESSION_KEY_ALGORITHM" ]]; then
+    echo "Conflicting XT_WITH_SESSION_ENCRYPTION_MECHANISM [$XT_WITH_SESSION_ENCRYPTION_MECHANISM] and XT_WITH_SESSION_KEY_ALGORITHM [$XT_WITH_SESSION_KEY_ALGORITHM]" >&2
+    exit 1
+  fi
+  session_encryption_mechanism="${XT_WITH_SESSION_ENCRYPTION_MECHANISM:-$XT_WITH_SESSION_KEY_ALGORITHM}"
+  if [[ -n "$session_encryption_mechanism" ]]; then
+    if grep -q -- '--session-encryption-mechanism' < <(jar_help decrypt); then
+      args+=(--session-encryption-mechanism="$session_encryption_mechanism")
+    else
+      args+=(--rewrap-key-type="$session_encryption_mechanism")
+    fi
   fi
 fi
 

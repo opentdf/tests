@@ -245,6 +245,12 @@ feature_type = Literal[
     # client), as opposed to "mechanism-mlkem" which covers ML-KEM as the
     # KAS-managed TDF/KAO wrapping key.
     "session-key-mlkem",
+    # DSPX-5816: SDK defaults omitted decrypts to mlkem:1024 with automatic
+    # one-time rsa:4096 fallback and accepts --session-encryption-mechanism.
+    "session-encryption-mechanism-default-mlkem",
+    # DSPX-5816: SDK supports explicit rsa:4096 as a rewrap session encryption
+    # mechanism.
+    "session-key-rsa4096",
     "ns_grants",
     "obligations",
     # Decrypt only a plaintext byte range (``--offset``/``--length``), reading
@@ -434,6 +440,11 @@ class PlatformFeatureSet(BaseModel):
 
         if self.semver >= (0, 6, 0):
             self.features.add("key_management")
+
+        # KAS rewrap accepts RSA-4096 clientPublicKey (and ocrypto RSA-4096
+        # KeyType landed in platform v0.7.1).
+        if self.semver >= (0, 7, 1):
+            self.features.add("session-key-rsa4096")
 
         # Audit logging was added in platform v0.10.0
         # Version 0.9.0 and earlier do not emit audit logs
@@ -955,6 +966,8 @@ class SDK:
         ignore_kas_allowlist: bool = False,
         session_key_algorithm: str = "",
         plaintext_range: tuple[int, int | None] | None = None,
+        *,
+        session_encryption_mechanism: str = "",
     ) -> tuple[list[str], dict[str, str]]:
         """Build the argv and CLI-specific env vars for a decrypt invocation.
 
@@ -965,7 +978,22 @@ class SDK:
         ``ct_file`` may be an http(s) URL (feature ``http_range_source``).
         ``plaintext_range`` is ``(offset, length)``; a length of None means to
         the end (feature ``partial_decrypt``).
+        ``session_encryption_mechanism`` is the canonical name for the rewrap
+        session encryption mechanism; ``session_key_algorithm`` is kept as a
+        backward-compatible alias.
         """
+        if (
+            session_encryption_mechanism
+            and session_key_algorithm
+            and session_encryption_mechanism != session_key_algorithm
+        ):
+            raise ValueError(
+                "Conflicting session_encryption_mechanism "
+                f"({session_encryption_mechanism!r}) and session_key_algorithm "
+                f"({session_key_algorithm!r})"
+            )
+        mechanism = session_encryption_mechanism or session_key_algorithm
+
         c = [
             self.path,
             "decrypt",
@@ -977,8 +1005,10 @@ class SDK:
         local_env: dict[str, str] = {}
         if assert_keys:
             local_env |= {"XT_WITH_ASSERTION_VERIFICATION_KEYS": assert_keys}
-        if session_key_algorithm:
-            local_env |= {"XT_WITH_SESSION_KEY_ALGORITHM": session_key_algorithm}
+        if mechanism:
+            local_env["XT_WITH_SESSION_ENCRYPTION_MECHANISM"] = mechanism
+            # Already-installed dist shims may still read only the legacy name.
+            local_env["XT_WITH_SESSION_KEY_ALGORITHM"] = mechanism
         if not verify_assertions:
             local_env |= {"XT_WITH_VERIFY_ASSERTIONS": "false"}
         if kasallowlist:
@@ -1003,6 +1033,8 @@ class SDK:
         ignore_kas_allowlist: bool = False,
         session_key_algorithm: str = "",
         plaintext_range: tuple[int, int | None] | None = None,
+        *,
+        session_encryption_mechanism: str = "",
     ):
         c, local_env = self.decrypt_command(
             ct_file,
@@ -1012,6 +1044,7 @@ class SDK:
             verify_assertions=verify_assertions,
             kasallowlist=kasallowlist,
             ignore_kas_allowlist=ignore_kas_allowlist,
+            session_encryption_mechanism=session_encryption_mechanism,
             session_key_algorithm=session_key_algorithm,
             plaintext_range=plaintext_range,
         )
