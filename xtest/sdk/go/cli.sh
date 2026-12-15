@@ -188,7 +188,19 @@ if [ "$1" == "supports" ]; then
       "${cmd[@]}" help decrypt | grep -- '--offset'
       exit $?
       ;;
-    dpop | dpop_nonce_challenge | http_range_source | session-encryption-mechanism-default-mlkem | session-key-rsa4096)
+    session-key-rsa4096)
+      # Newer otdfctl builds advertise session-key-rsa4096 in --version --json's
+      # supported_features list. Fall back to grepping `help decrypt` so builds
+      # from opentdf/platform#4419 (or when the sdk module lags otdfctl) still
+      # report rsa:4096 support.
+      if "${cmd[@]}" --version --json 2>/dev/null | jq -e --arg f "$2" '.supported_features | index($f)' >/dev/null 2>&1; then
+        exit 0
+      fi
+      set -o pipefail
+      "${cmd[@]}" help decrypt | grep -Fq 'rsa:4096'
+      exit $?
+      ;;
+    dpop | dpop_nonce_challenge | http_range_source | session-encryption-mechanism-default-mlkem)
       set -o pipefail
       "${cmd[@]}" --version --json | jq -e --arg f "$2" '.supported_features |
  index($f)'
