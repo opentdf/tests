@@ -8,6 +8,7 @@ This module contains fixtures for:
 - Base key configuration
 """
 
+import base64
 import hashlib
 import json
 import os
@@ -581,20 +582,44 @@ def provision_base_key(otdfctl: OpentdfCommandLineTool) -> None:
     kas = otdfctl.kas_registry_create_if_not_present(
         os.getenv("KASURL", "http://localhost:8080/kas"), load_cached_kas_keys()
     )
-    key = next(
-        (k for k in otdfctl.kas_registry_keys_list(kas) if k.key.key_id == "r1"), None
-    )
-    if key is None:
+    public_pem = (Path(PLATFORM_DIR) / "kas-cert.pem").read_text()
+    # otdfctl imports a base64-encoded PEM; some versions return plain PEM.
+    pem = public_pem.strip()
+    expected = (pem, base64.b64encode(pem.encode()).decode())
+
+    def eligible(details: abac.KasKeyResponseKeyDetails) -> bool:
+        # policy.KeyStatus ACTIVE; KeyMode CONFIG_ROOT_KEY, PROVIDER_ROOT_KEY, REMOTE.
+        return (
+            details.key_status == 1
+            and details.key_mode in (1, 2, 3)
+            and details.public_key_ctx.pem.strip() in expected
+        )
+
+    existing = {k.key.key_id: k for k in otdfctl.kas_registry_keys_list(kas)}
+    # Prefer the file-backed KID on a fresh platform. Never overwrite an
+    # existing public-only mapping or reuse a rotated or unrelated key.
+    key_id = "r1"
+    suffix = 0
+    while key_id in existing:
+        key = existing[key_id]
+        if eligible(key.key):
+            break
+        suffix += 1
+        key_id = "xtest-base-r1" if suffix == 1 else f"xtest-base-r1-{suffix}"
+    else:
         key = otdfctl.kas_registry_import_key(
             kas,
             private_pem=(Path(PLATFORM_DIR) / "kas-private.pem").read_text(),
-            public_pem=(Path(PLATFORM_DIR) / "kas-cert.pem").read_text(),
-            key_id="r1",
+            public_pem=public_pem,
+            key_id=key_id,
             legacy=False,
             wrapping_key=os.environ["OT_ROOT_KEY"],
             wrapping_key_id="root",
             algorithm="rsa:2048",
         )
+        # A concurrent import can return the winner of a key ID collision.
+        if not eligible(key.key):
+            raise ValueError(f"Imported KAS key {key_id} is not eligible as Base Key")
     otdfctl.set_base_key(key, kas)
 
 

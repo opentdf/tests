@@ -62,7 +62,7 @@ on:
         required: false
         type: string
         default: ""
-        description: "Run the sparse partial decrypt (DSPX-5545) at this size, e.g. '100GiB+112KiB' (the weekly run's; the odd 112 KiB leaves a short last segment) or '4.5GiB+112KiB' to check wiring: each SDK encrypts once into a store that keeps only the planned extents, and every SDK partially decrypts them through an NFS mount. Empty skips it unless sparse-only is set."
+        description: "Run the sparse partial decrypt at this size, e.g. '100GiB+112KiB' (the weekly run's; the odd 112 KiB leaves a short last segment) or '4.5GiB+112KiB' to check wiring: each SDK encrypts once into a store that keeps only the planned extents, and every SDK partially decrypts them through an NFS mount. Empty skips it unless sparse-only is set."
       sparse-only:
         required: false
         type: boolean
@@ -678,7 +678,7 @@ jobs:
           fromJson(steps.configure-java.outputs.heads)[0] != null
           && (startsWith(matrix.sdk-version, 'go@') || startsWith(matrix.sdk-version, 'java@'))
           && contains(fromJSON(needs.resolve-versions.outputs.heads), matrix.platform-tag)
-        run: |-
+        run: &configure-java-protocol |-
           echo "Replacing .env files for java-sdk..."
           echo "Platform tag: $platform_tag"
           echo "Java version info: $java_version_info"
@@ -690,7 +690,7 @@ jobs:
               # when the target schema has reserved that field. The running
               # service remains the platform revision under test.
               if grep -q 'reserved "grants"' "$PLATFORM_DIR/service/policy/objects.proto" &&
-                 grep -q 'getGrantsList(' "otdftests/xtest/sdk/java/src/$TAG/sdk/src/main/java/io/opentdf/platform/sdk/Autoconfigure.java"; then
+                grep -q 'getGrantsList(' "otdftests/xtest/sdk/java/src/$TAG/sdk/src/main/java/io/opentdf/platform/sdk/Autoconfigure.java"; then
                 echo "Using Java SDK protocol pin for $TAG (legacy grant accessors)"
                 continue
               fi
@@ -734,16 +734,17 @@ jobs:
         env:
           PLATFORM_TAG: ${{ matrix.platform-tag }}
 
-      - name: Check key management support and prepare root key
+      - &prepare-root-key
+        name: Check key management support and prepare root key
         id: km-check
         run: |-
           OT_CONFIG_FILE="$(pwd)/opentdf.yaml"
           echo "OT_CONFIG_FILE=$OT_CONFIG_FILE" >> "$GITHUB_ENV"
           # Determine if the config declares either key_management field
-          key_management=$(yq e '.services.kas.key_management' "$OT_CONFIG_FILE" 2>/dev/null || echo "null")
-          preview_key_management=$(yq e '.services.kas.preview.key_management' "$OT_CONFIG_FILE" 2>/dev/null || echo "null")
+          key_management=$(yq e '.services.kas.key_management' "$OT_CONFIG_FILE" 2> /dev/null || echo "null")
+          preview_key_management=$(yq e '.services.kas.preview.key_management' "$OT_CONFIG_FILE" 2> /dev/null || echo "null")
           case "$key_management:$preview_key_management" in
-            true:*|false:*|*:true|*:false)
+            true:* | false:* | *:true | *:false)
               echo "KEY_MANAGEMENT_SUPPORTED=true" >> "$GITHUB_ENV"
               echo "supported=true" >> "$GITHUB_OUTPUT"
               ;;
@@ -752,8 +753,8 @@ jobs:
               echo "supported=false" >> "$GITHUB_OUTPUT"
               ;;
           esac
-          # Prepare a root key for use by additional KAS instances
-          existing_root_key=$(yq e '.services.kas.root_key' "$OT_CONFIG_FILE" 2>/dev/null || echo "")
+          # Prepare the wrapping key for Base Key import and additional KAS instances
+          existing_root_key=$(yq e '.services.kas.root_key' "$OT_CONFIG_FILE" 2> /dev/null || echo "")
           if [ -n "$existing_root_key" ] && [ "$existing_root_key" != "null" ]; then
             echo "Using existing root key from config"
             echo "OT_ROOT_KEY=$existing_root_key" >> "$GITHUB_ENV"
@@ -809,8 +810,9 @@ jobs:
       ######## RUN THE TESTS #############
       - name: Run legacy decryption tests
         run: |-
-          skip_flag=$([[ "$SKIP_RELEASED_PAIRS" == "true" ]] && echo "--skip-released-pairs" || echo "")
-          uv run pytest -n auto --dist worksteal --html=test-results/sdk-${FOCUS_SDK}-${PLATFORM_TAG}.html --self-contained-html --sdks-decrypt "${ENCRYPT_SDK}" -ra -v --focus "$FOCUS_SDK" $skip_flag -m legacy
+          skip_flag=()
+          [[ "$SKIP_RELEASED_PAIRS" == "true" ]] && skip_flag=(--skip-released-pairs)
+          uv run pytest -n auto --dist worksteal --html="test-results/sdk-${FOCUS_SDK}-${PLATFORM_TAG}.html" --self-contained-html --sdks-decrypt "${ENCRYPT_SDK}" -ra -v --focus "$FOCUS_SDK" "${skip_flag[@]}" -m legacy
         working-directory: otdftests/xtest
         env:
           PLATFORM_DIR: "../../${{ steps.run-platform.outputs.platform-working-dir }}"
@@ -821,8 +823,9 @@ jobs:
       - name: Run all standard xtests
         if: ${{ env.FOCUS_SDK == 'all' }}
         run: |-
-          skip_flag=$([[ "$SKIP_RELEASED_PAIRS" == "true" ]] && echo "--skip-released-pairs" || echo "")
-          uv run pytest -n auto --dist loadscope --html=test-results/sdk-${FOCUS_SDK}-${PLATFORM_TAG}.html --self-contained-html --sdks-encrypt "${ENCRYPT_SDK}" -ra -v $skip_flag -m core
+          skip_flag=()
+          [[ "$SKIP_RELEASED_PAIRS" == "true" ]] && skip_flag=(--skip-released-pairs)
+          uv run pytest -n auto --dist loadscope --html="test-results/sdk-${FOCUS_SDK}-${PLATFORM_TAG}.html" --self-contained-html --sdks-encrypt "${ENCRYPT_SDK}" -ra -v "${skip_flag[@]}" -m core
         working-directory: otdftests/xtest
         env:
           PLATFORM_DIR: "../../${{ steps.run-platform.outputs.platform-working-dir }}"
@@ -834,8 +837,9 @@ jobs:
       - name: Run xtests focusing on a specific SDK
         if: ${{ env.FOCUS_SDK != 'all' }}
         run: |-
-          skip_flag=$([[ "$SKIP_RELEASED_PAIRS" == "true" ]] && echo "--skip-released-pairs" || echo "")
-          uv run pytest -n auto --dist loadscope --html=test-results/sdk-${FOCUS_SDK}-${PLATFORM_TAG}.html --self-contained-html --sdks-encrypt "${ENCRYPT_SDK}" -ra -v --focus "$FOCUS_SDK" $skip_flag -m core
+          skip_flag=()
+          [[ "$SKIP_RELEASED_PAIRS" == "true" ]] && skip_flag=(--skip-released-pairs)
+          uv run pytest -n auto --dist loadscope --html="test-results/sdk-${FOCUS_SDK}-${PLATFORM_TAG}.html" --self-contained-html --sdks-encrypt "${ENCRYPT_SDK}" -ra -v --focus "$FOCUS_SDK" "${skip_flag[@]}" -m core
         working-directory: otdftests/xtest
         env:
           PLATFORM_DIR: "../../${{ steps.run-platform.outputs.platform-working-dir }}"
@@ -961,14 +965,15 @@ jobs:
       - name: Run attribute based configuration tests
         if: ${{ steps.multikas.outputs.supported == 'true' }}
         run: |-
-          skip_flag=$([[ "$SKIP_RELEASED_PAIRS" == "true" ]] && echo "--skip-released-pairs" || echo "")
+          skip_flag=()
+          [[ "$SKIP_RELEASED_PAIRS" == "true" ]] && skip_flag=(--skip-released-pairs)
           uv run pytest -ra -v --numprocesses auto --dist loadscope \
-            --html test-results/attributes-${FOCUS_SDK}-${PLATFORM_TAG}.html \
+            --html "test-results/attributes-${FOCUS_SDK}-${PLATFORM_TAG}.html" \
             --self-contained-html \
             --audit-log-dir test-results/audit-logs \
             --sdks-encrypt "${ENCRYPT_SDK}" \
             --focus "$FOCUS_SDK" \
-            $skip_flag \
+            "${skip_flag[@]}" \
             -m multikas
         working-directory: otdftests/xtest
         env:
@@ -1200,15 +1205,10 @@ jobs:
 
       - name: point java heads at the platform under test
         if: matrix.sdk == 'java' && fromJson(steps.configure-sdk.outputs.heads)[0] != null
-        run: |-
-          for row in $(echo "$java_version_info" | jq -c '.[]'); do
-            TAG=$(echo "$row" | jq -r '.tag')
-            HEAD=$(echo "$row" | jq -r '.head')
-            if [[ "$HEAD" == "true" ]]; then
-              echo "PLATFORM_BRANCH=$platform_ref" > "otdftests/xtest/sdk/java/${TAG}.env"
-            fi
-          done
+        run: *configure-java-protocol
         env:
+          PLATFORM_DIR: ${{ steps.run-platform.outputs.platform-working-dir }}
+          platform_tag: main
           java_version_info: ${{ needs.resolve-versions.outputs.java }}
           platform_ref: ${{ needs.resolve-versions.outputs.platform-main-sha }}
 
@@ -1232,6 +1232,7 @@ jobs:
       # --locked --no-build: install exactly what uv.lock pins, and run no
       # setup scripts doing it. A benchmark that measured a differently
       # resolved dependency set would be measuring the wrong thing anyway.
+      - *prepare-root-key
       - name: Install test dependencies
         run: uv sync --locked --no-build
         working-directory: otdftests/xtest
@@ -1246,6 +1247,7 @@ jobs:
       - name: Run performance benchmarks
         id: bench
         run: |-
+          uv run --frozen --no-build python -c 'from conftest import load_otdfctl; from fixtures.keys import provision_base_key; provision_base_key(load_otdfctl())'
           uv run --frozen --no-build pytest -ra -v \
             --bench \
             --sdks "$BENCH_SDK" \
@@ -1309,7 +1311,7 @@ jobs:
           if-no-files-found: ignore
 
   # 2.1 GiB (`medium` / `-m zip64`) suites: ZIP64 boundary conformance
-  # (DSPX-4592) and bounded multi-GiB SDK controls.
+  # and bounded multi-GiB SDK controls.
   #
   # ZIP central-directory offsets and sizes are 32-bit *unsigned* on the wire.
   # A reader that widens one with a signed read sees anything at or above 2**31
@@ -1362,7 +1364,7 @@ jobs:
       # workspace volume cannot be relied on to hold alongside three SDK
       # toolchains. /mnt is the runner's large ephemeral disk; XT_TMP_DIR moves
       # the fixtures there. Keep this figure in step with the strategy comment
-      # above and with spec/DSPX-4592.md, which cites this step as the source.
+      # above and with the ZIP64 test specification.
       - name: Reclaim disk and stage a scratch volume
         id: scratch
         env:
@@ -1520,15 +1522,10 @@ jobs:
 
       - name: point java heads at the platform under test
         if: fromJson(steps.configure-java.outputs.heads)[0] != null
-        run: |-
-          for row in $(echo "$java_version_info" | jq -c '.[]'); do
-            TAG=$(echo "$row" | jq -r '.tag')
-            HEAD=$(echo "$row" | jq -r '.head')
-            if [[ "$HEAD" == "true" ]]; then
-              echo "PLATFORM_BRANCH=$platform_ref" > "otdftests/xtest/sdk/java/${TAG}.env"
-            fi
-          done
+        run: *configure-java-protocol
         env:
+          PLATFORM_DIR: ${{ steps.run-platform.outputs.platform-working-dir }}
+          platform_tag: main
           java_version_info: ${{ needs.resolve-versions.outputs.java }}
           platform_ref: ${{ needs.resolve-versions.outputs.platform-main-sha }}
 
@@ -1557,6 +1554,7 @@ jobs:
           BUF_INPUT_HTTPS_PASSWORD: ${{ secrets.PERSONAL_ACCESS_TOKEN_OPENTDF }}
 
       ######## RUN #############
+      - *prepare-root-key
       - name: Install test dependencies
         run: uv sync --locked --no-build
         working-directory: otdftests/xtest
@@ -1574,6 +1572,7 @@ jobs:
       - name: Run 2.1 GiB suites
         id: zip64
         run: |-
+          uv run --frozen --no-build python -c 'from conftest import load_otdfctl; from fixtures.keys import provision_base_key; provision_base_key(load_otdfctl())'
           uv run --frozen --no-build pytest -ra -v \
             --sizes medium \
             --sdks-encrypt "$ZIP64_SDK" \
@@ -1598,8 +1597,7 @@ jobs:
           # the workspace disk.
           XT_TMP_DIR: /mnt/xtest-tmp
 
-      # A green job whose tests were all skipped is the exact failure mode
-      # DSPX-4592 exists to close, and it is invisible in the job status. Parse
+      # A green job can hide a suite whose tests were all skipped. Parse
       # the junit XML rather than grepping the log: a skipped cell and a cell
       # that printed the word "skipped" are different things.
       #
@@ -1693,13 +1691,13 @@ jobs:
           path: ${{ steps.run-platform.outputs.platform-log-file }}
           if-no-files-found: ignore
 
-  # DSPX-5545: partial decrypt of a TDF too large to keep. Each SDK encrypts
+  # Partial decrypt of a TDF too large to keep. Each SDK encrypts
   # sparse-size bytes of generated plaintext once (100 GiB + 112 KiB, so the
   # last segment is short), streamed into a store that keeps only the extents
   # the planned reads need plus the ZIP tail; every SDK then decrypts each
   # planned range from an NFS mount of the store. Local disk holds the
   # manifest and a few segments, and the test asserts it, so a standard runner
-  # holds a 100 GiB TDF -- and, at a longer timeout, the DSPX-5546 sizes. One
+  # holds a 100 GiB TDF -- and, at a longer timeout, larger sizes. One
   # runner, SDKs in turn: each encrypt is the long part, and one platform
   # serves them all.
   #
@@ -1896,15 +1894,10 @@ jobs:
 
       - name: point java heads at the platform under test
         if: contains(env.SPARSE_SDKS, 'java') && fromJson(steps.configure-java.outputs.heads)[0] != null
-        run: |-
-          for row in $(echo "$java_version_info" | jq -c '.[]'); do
-            TAG=$(echo "$row" | jq -r '.tag')
-            HEAD=$(echo "$row" | jq -r '.head')
-            if [[ "$HEAD" == "true" ]]; then
-              echo "PLATFORM_BRANCH=$platform_ref" > "otdftests/xtest/sdk/java/${TAG}.env"
-            fi
-          done
+        run: *configure-java-protocol
         env:
+          PLATFORM_DIR: ${{ steps.run-platform.outputs.platform-working-dir }}
+          platform_tag: main
           java_version_info: ${{ steps.builds.outputs.java }}
           platform_ref: ${{ needs.resolve-versions.outputs.platform-main-sha }}
 
@@ -1932,6 +1925,7 @@ jobs:
           BUF_INPUT_HTTPS_USERNAME: opentdf-bot
           BUF_INPUT_HTTPS_PASSWORD: ${{ secrets.PERSONAL_ACCESS_TOKEN_OPENTDF }}
 
+      - *prepare-root-key
       - name: Install test dependencies
         run: uv sync --locked --no-build
         working-directory: otdftests/xtest
@@ -1942,6 +1936,7 @@ jobs:
       # No heap overrides, so a CLI that buffers shows up in peak RSS.
       - name: Encrypt once per SDK, then partially decrypt through the mount
         run: |-
+          uv run --frozen --no-build python -c 'from conftest import load_otdfctl; from fixtures.keys import provision_base_key; provision_base_key(load_otdfctl())'
           seg=()
           if [[ -n "$SPARSE_SEGMENT_SIZE" ]]; then
             seg=(--sparse-segment-size "$SPARSE_SEGMENT_SIZE")
