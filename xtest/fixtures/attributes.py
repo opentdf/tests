@@ -1,11 +1,11 @@
 """Attribute and attribute value fixtures for ABAC testing.
 
 This module contains fixtures for setting up various attribute configurations:
-- Single/multi-KAS grants
+- Single/multi-KAS mappings
 - OR (ANY_OF) and AND (ALL_OF) rule types
 - HIERARCHY rule types
-- Attribute-level, value-level, and namespace-level grants
-- Mixed grant scenarios (attr + value, ns + value)
+- Attribute-level, value-level, and namespace-level mappings
+- Mixed mapping scenarios (attr + value, ns + value)
 """
 
 import random
@@ -34,7 +34,26 @@ def temporary_namespace(otdfctl: OpentdfCommandLineTool):
         pytest.skip(f"Failed to create temporary namespace: {e}")
 
 
-# Single KAS grant fixtures
+def _map_key(
+    otdfctl: OpentdfCommandLineTool,
+    kas: abac.KasEntry,
+    public_key: abac.KasPublicKey,
+    target: abac.Namespace | abac.Attribute | abac.AttributeValue,
+) -> None:
+    platform = tdfs.get_platform_features()
+    if platform.semver is not None and "key_management" not in platform.features:
+        otdfctl.assign_legacy_grant(kas, target)
+        return
+    key = otdfctl.kas_registry_create_public_key_only(kas, public_key)
+    if isinstance(target, abac.Namespace):
+        otdfctl.key_assign_ns(key, target)
+    elif isinstance(target, abac.Attribute):
+        otdfctl.key_assign_attr(key, target)
+    else:
+        otdfctl.key_assign_value(key, target)
+
+
+# Single KAS mapping fixtures
 @pytest.fixture(scope="module")
 def attribute_single_kas_grant(
     otdfctl: OpentdfCommandLineTool,
@@ -43,8 +62,7 @@ def attribute_single_kas_grant(
     otdf_client_scs: abac.SubjectConditionSet,
     temporary_namespace: abac.Namespace,
 ):
-    """Attribute with single KAS grant on value 'a'."""
-    pfs = tdfs.get_platform_features()
+    """Attribute with single KAS mapping on value 'a'."""
     anyof = otdfctl.attribute_create(
         temporary_namespace, "letter", abac.AttributeRule.ANY_OF, ["a"]
     )
@@ -56,17 +74,12 @@ def attribute_single_kas_grant(
     sm = otdfctl.scs_map(otdf_client_scs, alpha)
     assert sm.attribute_value.value == "a"
     # Now assign it to the current KAS
-    if "key_management" not in pfs.features:
-        otdfctl.grant_assign_value(kas_entry_alpha, alpha)
-    else:
-        kas_key = otdfctl.kas_registry_create_public_key_only(
-            kas_entry_alpha, kas_public_key_r1
-        )
-        otdfctl.key_assign_value(kas_key, alpha)
+    _map_key(otdfctl, kas_entry_alpha, kas_public_key_r1, alpha)
+
     return anyof
 
 
-# Two KAS grant fixtures (OR/AND)
+# Two KAS mapping fixtures (OR/AND)
 @pytest.fixture(scope="module")
 def attribute_two_kas_grant_or(
     otdfctl: OpentdfCommandLineTool,
@@ -76,7 +89,7 @@ def attribute_two_kas_grant_or(
     otdf_client_scs: abac.SubjectConditionSet,
     temporary_namespace: abac.Namespace,
 ):
-    """Attribute with ANY_OF rule and two KAS grants (alpha on kas1, beta on kas2)."""
+    """Attribute with ANY_OF rule and two KAS mappings (alpha on kas1, beta on kas2)."""
     anyof = otdfctl.attribute_create(
         temporary_namespace, "letra", abac.AttributeRule.ANY_OF, ["alpha", "beta"]
     )
@@ -90,19 +103,9 @@ def attribute_two_kas_grant_or(
     assert sm.attribute_value.value == "alpha"
 
     # Now assign it to the current KAS
-    if "key_management" not in tdfs.get_platform_features().features:
-        otdfctl.grant_assign_value(kas_entry_alpha, alpha)
-        otdfctl.grant_assign_value(kas_entry_beta, beta)
-    else:
-        kas_key_alph = otdfctl.kas_registry_create_public_key_only(
-            kas_entry_alpha, kas_public_key_r1
-        )
-        otdfctl.key_assign_value(kas_key_alph, alpha)
+    _map_key(otdfctl, kas_entry_alpha, kas_public_key_r1, alpha)
+    _map_key(otdfctl, kas_entry_beta, kas_public_key_r1, beta)
 
-        kas_key_beta = otdfctl.kas_registry_create_public_key_only(
-            kas_entry_beta, kas_public_key_r1
-        )
-        otdfctl.key_assign_value(kas_key_beta, beta)
     return anyof
 
 
@@ -115,7 +118,7 @@ def attribute_two_kas_grant_and(
     otdf_client_scs: abac.SubjectConditionSet,
     temporary_namespace: abac.Namespace,
 ):
-    """Attribute with ALL_OF rule and two KAS grants (alef on kas1, bet on kas2)."""
+    """Attribute with ALL_OF rule and two KAS mappings (alef on kas1, bet on kas2)."""
     allof = otdfctl.attribute_create(
         temporary_namespace, "ot", abac.AttributeRule.ALL_OF, ["alef", "bet", "gimmel"]
     )
@@ -132,24 +135,13 @@ def attribute_two_kas_grant_and(
     assert sm2.attribute_value.value == "bet"
 
     # Now assign it to the current KAS
-    if "key_management" not in tdfs.get_platform_features().features:
-        otdfctl.grant_assign_value(kas_entry_alpha, alef)
-        otdfctl.grant_assign_value(kas_entry_beta, bet)
-    else:
-        kas_key_alpha = otdfctl.kas_registry_create_public_key_only(
-            kas_entry_alpha, kas_public_key_r1
-        )
-        otdfctl.key_assign_value(kas_key_alpha, alef)
-
-        kas_key_beta = otdfctl.kas_registry_create_public_key_only(
-            kas_entry_beta, kas_public_key_r1
-        )
-        otdfctl.key_assign_value(kas_key_beta, bet)
+    _map_key(otdfctl, kas_entry_alpha, kas_public_key_r1, alef)
+    _map_key(otdfctl, kas_entry_beta, kas_public_key_r1, bet)
 
     return allof
 
 
-# Attribute-level KAS grant
+# Attribute-level KAS mapping
 @pytest.fixture(scope="module")
 def one_attribute_attr_kas_grant(
     otdfctl: OpentdfCommandLineTool,
@@ -158,7 +150,7 @@ def one_attribute_attr_kas_grant(
     otdf_client_scs: abac.SubjectConditionSet,
     temporary_namespace: abac.Namespace,
 ) -> abac.Attribute:
-    """Attribute with attribute-level KAS grant."""
+    """Attribute with attribute-level KAS mapping."""
     anyof = otdfctl.attribute_create(
         temporary_namespace, "attrgrant", abac.AttributeRule.ANY_OF, ["alpha"]
     )
@@ -171,13 +163,8 @@ def one_attribute_attr_kas_grant(
     assert sm.attribute_value.value == "alpha"
 
     # Now assign it to the current KAS
-    if "key_management" not in tdfs.get_platform_features().features:
-        otdfctl.grant_assign_attr(kas_entry_gamma, anyof)
-    else:
-        kas_key_alpha = otdfctl.kas_registry_create_public_key_only(
-            kas_entry_gamma, kas_public_key_r1
-        )
-        otdfctl.key_assign_attr(kas_key_alpha, anyof)
+    _map_key(otdfctl, kas_entry_gamma, kas_public_key_r1, anyof)
+
     return anyof
 
 
@@ -265,7 +252,7 @@ def attribute_with_hierarchy_type(
     return hierarchy_attr
 
 
-# Mixed grant scenarios (attribute + value)
+# Mixed mapping scenarios (attribute + value)
 @pytest.fixture(scope="module")
 def attr_and_value_kas_grants_or(
     otdfctl: OpentdfCommandLineTool,
@@ -275,7 +262,7 @@ def attr_and_value_kas_grants_or(
     otdf_client_scs: abac.SubjectConditionSet,
     temporary_namespace: abac.Namespace,
 ) -> abac.Attribute:
-    """Attribute with ANY_OF rule and mixed attr+value KAS grants."""
+    """Attribute with ANY_OF rule and mixed attr+value KAS mappings."""
     anyof = otdfctl.attribute_create(
         temporary_namespace,
         "attrorvalgrant",
@@ -292,19 +279,8 @@ def attr_and_value_kas_grants_or(
     assert sm.attribute_value.value == "alpha"
 
     # Now assign it to the current KAS
-    if "key_management" not in tdfs.get_platform_features().features:
-        otdfctl.grant_assign_attr(kas_entry_gamma, anyof)
-        otdfctl.grant_assign_value(kas_entry_alpha, beta)
-    else:
-        kas_key_attr = otdfctl.kas_registry_create_public_key_only(
-            kas_entry_gamma, kas_public_key_r1
-        )
-        otdfctl.key_assign_attr(kas_key_attr, anyof)
-
-        kas_key_beta = otdfctl.kas_registry_create_public_key_only(
-            kas_entry_alpha, kas_public_key_r1
-        )
-        otdfctl.key_assign_value(kas_key_beta, beta)
+    _map_key(otdfctl, kas_entry_gamma, kas_public_key_r1, anyof)
+    _map_key(otdfctl, kas_entry_alpha, kas_public_key_r1, beta)
 
     return anyof
 
@@ -318,7 +294,7 @@ def attr_and_value_kas_grants_and(
     otdf_client_scs: abac.SubjectConditionSet,
     temporary_namespace: abac.Namespace,
 ) -> abac.Attribute:
-    """Attribute with ALL_OF rule and mixed attr+value KAS grants."""
+    """Attribute with ALL_OF rule and mixed attr+value KAS mappings."""
     allof = otdfctl.attribute_create(
         temporary_namespace,
         "attrandvalgrant",
@@ -337,24 +313,13 @@ def attr_and_value_kas_grants_and(
     assert sm2.attribute_value.value == "beta"
 
     # Now assign it to the current KAS
-    if "key_management" not in tdfs.get_platform_features().features:
-        otdfctl.grant_assign_attr(kas_entry_gamma, allof)
-        otdfctl.grant_assign_value(kas_entry_alpha, beta)
-    else:
-        kas_key_attr = otdfctl.kas_registry_create_public_key_only(
-            kas_entry_gamma, kas_public_key_r1
-        )
-        otdfctl.key_assign_attr(kas_key_attr, allof)
-
-        kas_key_beta = otdfctl.kas_registry_create_public_key_only(
-            kas_entry_alpha, kas_public_key_r1
-        )
-        otdfctl.key_assign_value(kas_key_beta, beta)
+    _map_key(otdfctl, kas_entry_gamma, kas_public_key_r1, allof)
+    _map_key(otdfctl, kas_entry_alpha, kas_public_key_r1, beta)
 
     return allof
 
 
-# Namespace-level KAS grant
+# Namespace-level KAS mapping
 @pytest.fixture(scope="module")
 def one_attribute_ns_kas_grant(
     otdfctl: OpentdfCommandLineTool,
@@ -363,7 +328,7 @@ def one_attribute_ns_kas_grant(
     otdf_client_scs: abac.SubjectConditionSet,
     temporary_namespace: abac.Namespace,
 ) -> abac.Attribute:
-    """Attribute with namespace-level KAS grant."""
+    """Attribute with namespace-level KAS mapping."""
     anyof = otdfctl.attribute_create(
         temporary_namespace, "nsgrant", abac.AttributeRule.ANY_OF, ["alpha"]
     )
@@ -375,13 +340,7 @@ def one_attribute_ns_kas_grant(
     sm = otdfctl.scs_map(otdf_client_scs, alpha)
     assert sm.attribute_value.value == "alpha"
     # Now assign it to the current KAS
-    if "key_management" not in tdfs.get_platform_features().features:
-        otdfctl.grant_assign_ns(kas_entry_delta, temporary_namespace)
-    else:
-        kas_key_ns = otdfctl.kas_registry_create_public_key_only(
-            kas_entry_delta, kas_public_key_r1
-        )
-        otdfctl.key_assign_ns(kas_key_ns, temporary_namespace)
+    _map_key(otdfctl, kas_entry_delta, kas_public_key_r1, temporary_namespace)
 
     return anyof
 
@@ -422,7 +381,7 @@ def attribute_missing_value_key_mapping(
     return missing_value_fqn, kas_key.key.key_id
 
 
-# Mixed grant scenarios (namespace + value)
+# Mixed mapping scenarios (namespace + value)
 @pytest.fixture(scope="module")
 def ns_and_value_kas_grants_or(
     otdfctl: OpentdfCommandLineTool,
@@ -431,7 +390,7 @@ def ns_and_value_kas_grants_or(
     kas_public_key_r1: abac.KasPublicKey,
     otdf_client_scs: abac.SubjectConditionSet,
 ) -> abac.Attribute:
-    """Attribute with ANY_OF rule and mixed ns+value KAS grants."""
+    """Attribute with ANY_OF rule and mixed ns+value KAS mappings."""
     temp_namespace = create_temp_namesapce(otdfctl)
     anyof = otdfctl.attribute_create(
         temp_namespace,
@@ -449,19 +408,8 @@ def ns_and_value_kas_grants_or(
     assert sm.attribute_value.value == "alpha"
 
     # Now assign it to the current KAS
-    if "key_management" not in tdfs.get_platform_features().features:
-        otdfctl.grant_assign_value(kas_entry_alpha, beta)
-        otdfctl.grant_assign_ns(kas_entry_delta, temp_namespace)
-    else:
-        kas_key_beta = otdfctl.kas_registry_create_public_key_only(
-            kas_entry_alpha, kas_public_key_r1
-        )
-        otdfctl.key_assign_value(kas_key_beta, beta)
-
-        kas_key_ns = otdfctl.kas_registry_create_public_key_only(
-            kas_entry_delta, kas_public_key_r1
-        )
-        otdfctl.key_assign_ns(kas_key_ns, temp_namespace)
+    _map_key(otdfctl, kas_entry_alpha, kas_public_key_r1, beta)
+    _map_key(otdfctl, kas_entry_delta, kas_public_key_r1, temp_namespace)
 
     return anyof
 
@@ -474,7 +422,7 @@ def ns_and_value_kas_grants_and(
     kas_public_key_r1: abac.KasPublicKey,
     otdf_client_scs: abac.SubjectConditionSet,
 ) -> abac.Attribute:
-    """Attribute with ALL_OF rule and mixed ns+value KAS grants."""
+    """Attribute with ALL_OF rule and mixed ns+value KAS mappings."""
     temp_namespace = create_temp_namesapce(otdfctl)
     allof = otdfctl.attribute_create(
         temp_namespace,
@@ -494,19 +442,8 @@ def ns_and_value_kas_grants_and(
     assert sm2.attribute_value.value == "beta"
 
     # Now assign it to the current KAS
-    if "key_management" not in tdfs.get_platform_features().features:
-        otdfctl.grant_assign_value(kas_entry_alpha, beta)
-        otdfctl.grant_assign_ns(kas_entry_delta, temp_namespace)
-    else:
-        kas_key_beta = otdfctl.kas_registry_create_public_key_only(
-            kas_entry_alpha, kas_public_key_r1
-        )
-        otdfctl.key_assign_value(kas_key_beta, beta)
-
-        kas_key_ns = otdfctl.kas_registry_create_public_key_only(
-            kas_entry_delta, kas_public_key_r1
-        )
-        otdfctl.key_assign_ns(kas_key_ns, temp_namespace)
+    _map_key(otdfctl, kas_entry_alpha, kas_public_key_r1, beta)
+    _map_key(otdfctl, kas_entry_delta, kas_public_key_r1, temp_namespace)
 
     return allof
 
@@ -538,12 +475,6 @@ def attribute_default_rsa(
     assert sm.attribute_value.value == "wrapped"
 
     # Assign RSA key on default KAS
-    if "key_management" not in tdfs.get_platform_features().features:
-        otdfctl.grant_assign_value(kas_entry_default, wrapped)
-    else:
-        kas_key = otdfctl.kas_registry_create_public_key_only(
-            kas_entry_default, kas_public_key_r1
-        )
-        otdfctl.key_assign_value(kas_key, wrapped)
+    _map_key(otdfctl, kas_entry_default, kas_public_key_r1, wrapped)
 
     return anyof

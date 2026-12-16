@@ -686,6 +686,14 @@ jobs:
             TAG=$(echo "$row" | jq -r '.tag')
             HEAD=$(echo "$row" | jq -r '.head')
             if [[ "$HEAD" == "true" ]]; then
+              # A Java head still reading grants needs its POM's protocol pin
+              # when the target schema has reserved that field. The running
+              # service remains the platform revision under test.
+              if grep -q 'reserved "grants"' "$PLATFORM_DIR/service/policy/objects.proto" &&
+                 grep -q 'getGrantsList(' "otdftests/xtest/sdk/java/src/$TAG/sdk/src/main/java/io/opentdf/platform/sdk/Autoconfigure.java"; then
+                echo "Using Java SDK protocol pin for $TAG (legacy grant accessors)"
+                continue
+              fi
               echo "Creating .env file for tag: [$TAG]; pointing to platform ref [$platform_tag]"
               echo "PLATFORM_BRANCH=$platform_ref" > "otdftests/xtest/sdk/java/${TAG}.env"
             else
@@ -693,6 +701,7 @@ jobs:
             fi
           done
         env:
+          PLATFORM_DIR: ${{ steps.run-platform.outputs.platform-working-dir }}
           java_version_info: ${{ needs.resolve-versions.outputs.java }}
           platform_ref: ${{ fromJSON(needs.resolve-versions.outputs.platform-tag-to-sha)[matrix.platform-tag] }}
           platform_tag: ${{ matrix.platform-tag }}
@@ -767,6 +776,8 @@ jobs:
       # runner with concurrent xdist workers.
       - name: Validate xtest helper library and serial SDK controls
         run: |-
+          # Set the shared Base Key once, before any SDK probes or xdist workers.
+          uv run --frozen --no-build python -c 'from conftest import load_otdfctl; from fixtures.keys import provision_base_key; provision_base_key(load_otdfctl())'
           skip_flag=()
           [[ "$SKIP_RELEASED_PAIRS" == "true" ]] && skip_flag=(--skip-released-pairs)
           uv run --frozen --no-build pytest -ra -v \

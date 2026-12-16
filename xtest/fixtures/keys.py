@@ -18,6 +18,7 @@ import pytest
 
 import abac
 import tdfs
+from fixtures.kas import PLATFORM_DIR, load_cached_kas_keys
 from otdfctl import InvalidAlgorithm, OpentdfCommandLineTool
 
 
@@ -570,12 +571,39 @@ def legacy_imported_golden_r1_key(
     )
 
 
+def provision_base_key(otdfctl: OpentdfCommandLineTool) -> None:
+    """Seed the default KAS before the serial controls and parallel SDK tests."""
+    if "key_management" not in tdfs.get_platform_features().features:
+        return
+
+    # The default KAS uses its file-backed r1 for rewrap. Import that same
+    # pair: the registry rejects public-key-only records as the Base Key.
+    kas = otdfctl.kas_registry_create_if_not_present(
+        os.getenv("KASURL", "http://localhost:8080/kas"), load_cached_kas_keys()
+    )
+    key = next(
+        (k for k in otdfctl.kas_registry_keys_list(kas) if k.key.key_id == "r1"), None
+    )
+    if key is None:
+        key = otdfctl.kas_registry_import_key(
+            kas,
+            private_pem=(Path(PLATFORM_DIR) / "kas-private.pem").read_text(),
+            public_pem=(Path(PLATFORM_DIR) / "kas-cert.pem").read_text(),
+            key_id="r1",
+            legacy=False,
+            wrapping_key=os.environ["OT_ROOT_KEY"],
+            wrapping_key_id="root",
+            algorithm="rsa:2048",
+        )
+    otdfctl.set_base_key(key, kas)
+
+
 @pytest.fixture(scope="module")
 def base_key_e1(
     otdfctl: OpentdfCommandLineTool,
     kas_entry_km1: abac.KasEntry,
     root_key: str,
-) -> None:
+) -> typing.Iterator[None]:
     """Ensure a managed key 'e1' exists on km1 and is configured as the base key."""
     tdfs.get_platform_features().skip_if_unsupported("key_management")
 
@@ -592,4 +620,8 @@ def base_key_e1(
             wrapping_key_id="root",
         )
 
-    return otdfctl.set_base_key(key, kas_entry_km1)
+    otdfctl.set_base_key(key, kas_entry_km1)
+    try:
+        yield
+    finally:
+        provision_base_key(otdfctl)

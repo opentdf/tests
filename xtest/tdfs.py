@@ -411,8 +411,11 @@ class PlatformFeatureSet(BaseModel):
             v = "0.9.0"
 
         self.version = v
-        ver_match = _version_re.match(v)
+        ver_match = _version_re.match(v.removeprefix("v"))
         if not ver_match:
+            if v == "main" or v.startswith("pull-"):
+                self.features.add("key_management")
+                return
             print(f"PLATFORM_VERSION '{v}' does not match the expected format.")
             return
         major, minor, patch, _, _ = ver_match.groups()
