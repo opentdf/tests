@@ -136,32 +136,14 @@ class NamespaceKey(BaseModelIgnoreExtra):
     key_id: str
 
 
-# Deprecated
-class KasGrantNamespace(BaseModelIgnoreExtra):
-    namespace_id: str
-    key_access_server_id: str | None = None
-
-
 class AttributeKey(BaseModelIgnoreExtra):
     attribute_id: str
     key_id: str
 
 
-# Deprecated
-class KasGrantAttribute(BaseModelIgnoreExtra):
-    attribute_id: str
-    key_access_server_id: str | None = None
-
-
 class ValueKey(BaseModelIgnoreExtra):
     value_id: str
     key_id: str
-
-
-# Deprecated
-class KasGrantValue(BaseModelIgnoreExtra):
-    value_id: str
-    key_access_server_id: str | None = None
 
 
 kas_algorithm_type = Literal[

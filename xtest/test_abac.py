@@ -28,26 +28,18 @@ rewrap_403_pattern = (
 )
 
 
-dspx1153Fails = []
-
-try:
-    dspx1153Fails = [
-        tdfs.SDK("go", "v0.15.0"),
-    ]
-except FileNotFoundError:
-    dspx1153Fails = []
-
-
-def skip_dspx1153(encrypt_sdk: tdfs.SDK, decrypt_sdk: tdfs.SDK):
-    if encrypt_sdk != decrypt_sdk and decrypt_sdk in dspx1153Fails:
-        pytest.skip("dspx1153 fails with this SDK version combination")
+def skip_incompatible_go_decrypt(encrypt_sdk: tdfs.SDK, decrypt_sdk: tdfs.SDK):
+    if (
+        encrypt_sdk != decrypt_sdk
+        and decrypt_sdk.sdk == "go"
+        and decrypt_sdk.version == "v0.15.0"
+    ):
+        pytest.skip("Go v0.15.0 cannot decrypt this cross-SDK combination")
 
 
-def skip_dspx2457(encrypt_sdk: tdfs.SDK):
+def skip_java_mixed_keys(encrypt_sdk: tdfs.SDK):
     if encrypt_sdk.sdk == "java":
-        pytest.skip(
-            "DSPX-2457 Java SDK unable to handle KAS grants with different types"
-        )
+        pytest.skip("Java SDK cannot combine different key types")
 
 
 def assert_decrypt_fails_with_patterns(
@@ -88,8 +80,8 @@ def test_key_mapping_multiple_mechanisms(
     encrypted_tdf: EncryptFactory,
 ):
     tdfs.skip_if_unsupported(encrypt_sdk, "key_management")
-    skip_dspx2457(encrypt_sdk)
-    skip_dspx1153(encrypt_sdk, decrypt_sdk)
+    skip_java_mixed_keys(encrypt_sdk)
+    skip_incompatible_go_decrypt(encrypt_sdk, decrypt_sdk)
     if not in_focus & {encrypt_sdk, decrypt_sdk}:
         pytest.skip("Not in focus")
     tdfs.skip_if_unsupported(encrypt_sdk, "autoconfigure")
@@ -207,7 +199,7 @@ def test_key_mapping_extended_mechanisms(
     pfs = tdfs.get_platform_features()
     tdfs.skip_connectrpc_skew(encrypt_sdk, decrypt_sdk, pfs)
     tdfs.skip_hexless_skew(encrypt_sdk, decrypt_sdk)
-    skip_dspx1153(encrypt_sdk, decrypt_sdk)
+    skip_incompatible_go_decrypt(encrypt_sdk, decrypt_sdk)
 
     attr, key_ids = attribute_allof_with_extended_mechanisms
 
@@ -270,7 +262,7 @@ def test_key_mapping_extended_ec_mechanisms(
     )
     tdfs.skip_connectrpc_skew(encrypt_sdk, decrypt_sdk, pfs)
     tdfs.skip_hexless_skew(encrypt_sdk, decrypt_sdk)
-    skip_dspx1153(encrypt_sdk, decrypt_sdk)
+    skip_incompatible_go_decrypt(encrypt_sdk, decrypt_sdk)
 
     attr, key_ids = attribute_allof_with_extended_mechanisms
 
@@ -328,7 +320,7 @@ def test_key_mapping_extended_rsa_mechanisms(
     pfs = tdfs.get_platform_features()
     tdfs.skip_connectrpc_skew(encrypt_sdk, decrypt_sdk, pfs)
     tdfs.skip_hexless_skew(encrypt_sdk, decrypt_sdk)
-    skip_dspx1153(encrypt_sdk, decrypt_sdk)
+    skip_incompatible_go_decrypt(encrypt_sdk, decrypt_sdk)
 
     attr, key_ids = attribute_allof_with_extended_mechanisms
 
@@ -376,7 +368,7 @@ def test_autoconfigure_one_attribute_standard(
     audit_logs: AuditLogAsserter,
     encrypted_tdf: EncryptFactory,
 ):
-    skip_dspx1153(encrypt_sdk, decrypt_sdk)
+    skip_incompatible_go_decrypt(encrypt_sdk, decrypt_sdk)
     if not in_focus & {encrypt_sdk, decrypt_sdk}:
         pytest.skip("Not in focus")
     tdfs.skip_if_unsupported(encrypt_sdk, "autoconfigure")
@@ -423,7 +415,7 @@ def test_autoconfigure_two_kas_or_standard(
     audit_logs: AuditLogAsserter,
     encrypted_tdf: EncryptFactory,
 ):
-    skip_dspx1153(encrypt_sdk, decrypt_sdk)
+    skip_incompatible_go_decrypt(encrypt_sdk, decrypt_sdk)
     if not in_focus & {encrypt_sdk, decrypt_sdk}:
         pytest.skip("Not in focus")
     tdfs.skip_if_unsupported(encrypt_sdk, "autoconfigure")
@@ -476,7 +468,7 @@ def test_autoconfigure_double_kas_and(
     audit_logs: AuditLogAsserter,
     encrypted_tdf: EncryptFactory,
 ):
-    skip_dspx1153(encrypt_sdk, decrypt_sdk)
+    skip_incompatible_go_decrypt(encrypt_sdk, decrypt_sdk)
     if not in_focus & {encrypt_sdk, decrypt_sdk}:
         pytest.skip("Not in focus")
     tdfs.skip_if_unsupported(encrypt_sdk, "autoconfigure")
@@ -528,7 +520,7 @@ def test_autoconfigure_one_attribute_attr_grant(
     in_focus: set[tdfs.SDK],
     encrypted_tdf: EncryptFactory,
 ):
-    skip_dspx1153(encrypt_sdk, decrypt_sdk)
+    skip_incompatible_go_decrypt(encrypt_sdk, decrypt_sdk)
     if not in_focus & {encrypt_sdk, decrypt_sdk}:
         pytest.skip("Not in focus")
     tdfs.skip_if_unsupported(encrypt_sdk, "autoconfigure")
@@ -566,7 +558,7 @@ def test_autoconfigure_two_kas_or_attr_and_value_grant(
     in_focus: set[tdfs.SDK],
     encrypted_tdf: EncryptFactory,
 ):
-    skip_dspx1153(encrypt_sdk, decrypt_sdk)
+    skip_incompatible_go_decrypt(encrypt_sdk, decrypt_sdk)
     if not in_focus & {encrypt_sdk, decrypt_sdk}:
         pytest.skip("Not in focus")
     tdfs.skip_if_unsupported(encrypt_sdk, "autoconfigure")
@@ -611,7 +603,7 @@ def test_autoconfigure_two_kas_and_attr_and_value_grant(
     in_focus: set[tdfs.SDK],
     encrypted_tdf: EncryptFactory,
 ):
-    skip_dspx1153(encrypt_sdk, decrypt_sdk)
+    skip_incompatible_go_decrypt(encrypt_sdk, decrypt_sdk)
     if not in_focus & {encrypt_sdk, decrypt_sdk}:
         pytest.skip("Not in focus")
     tdfs.skip_if_unsupported(encrypt_sdk, "autoconfigure")
@@ -655,7 +647,7 @@ def test_autoconfigure_one_attribute_ns_grant(
     in_focus: set[tdfs.SDK],
     encrypted_tdf: EncryptFactory,
 ):
-    skip_dspx1153(encrypt_sdk, decrypt_sdk)
+    skip_incompatible_go_decrypt(encrypt_sdk, decrypt_sdk)
     if not in_focus & {encrypt_sdk, decrypt_sdk}:
         pytest.skip("Not in focus")
     tdfs.skip_if_unsupported(encrypt_sdk, "autoconfigure", "ns_grants")
@@ -693,7 +685,7 @@ def test_autoconfigure_two_kas_or_ns_and_value_grant(
     in_focus: set[tdfs.SDK],
     encrypted_tdf: EncryptFactory,
 ):
-    skip_dspx1153(encrypt_sdk, decrypt_sdk)
+    skip_incompatible_go_decrypt(encrypt_sdk, decrypt_sdk)
     if not in_focus & {encrypt_sdk, decrypt_sdk}:
         pytest.skip("Not in focus")
     tdfs.skip_if_unsupported(encrypt_sdk, "autoconfigure", "ns_grants")
@@ -738,7 +730,7 @@ def test_autoconfigure_two_kas_and_ns_and_value_grant(
     in_focus: set[tdfs.SDK],
     encrypted_tdf: EncryptFactory,
 ):
-    skip_dspx1153(encrypt_sdk, decrypt_sdk)
+    skip_incompatible_go_decrypt(encrypt_sdk, decrypt_sdk)
     if not in_focus & {encrypt_sdk, decrypt_sdk}:
         pytest.skip("Not in focus")
     tdfs.skip_if_unsupported(encrypt_sdk, "autoconfigure", "ns_grants")
@@ -1233,7 +1225,7 @@ def test_autoconfigure_key_management_two_kas_two_keys(
         pytest.skip("Not in focus")
     tdfs.skip_if_unsupported(encrypt_sdk, "key_management")
     tdfs.skip_if_unsupported(encrypt_sdk, "autoconfigure")
-    skip_dspx2457(encrypt_sdk)
+    skip_java_mixed_keys(encrypt_sdk)
     pfs = tdfs.get_platform_features()
     tdfs.skip_connectrpc_skew(encrypt_sdk, decrypt_sdk, pfs)
     tdfs.skip_hexless_skew(encrypt_sdk, decrypt_sdk)

@@ -19,9 +19,6 @@ from abac import (
     AttributeRule,
     AttributeValue,
     KasEntry,
-    KasGrantAttribute,
-    KasGrantNamespace,
-    KasGrantValue,
     KasKey,
     KasPublicKey,
     Namespace,
@@ -38,6 +35,19 @@ from abac import (
 )
 
 logger = logging.getLogger("xtest")
+
+
+def _pem_text(value: str) -> str:
+    """Unwrap the optional base64 transport encoding without changing PEM lines."""
+    try:
+        return base64.b64decode("".join(value.split()), validate=True).decode()
+    except ValueError:
+        return value
+
+
+def normalized_pem(value: str) -> str:
+    """Return a comparison token, ignoring PEM wrapping and whitespace."""
+    return "".join(_pem_text(value).split())
 
 
 class InvalidAlgorithm(Exception):
@@ -216,10 +226,30 @@ class OpentdfCommandLineTool:
     def kas_registry_create_public_key_only(
         self, kas: KasEntry, public_key: KasPublicKey
     ) -> KasKey:
-        # Check if key already exists before attempting to create
-        for k in self.kas_registry_keys_list(kas):
-            if k.key.key_id == public_key.kid and k.kas_uri == kas.uri:
-                return k
+        def verified(candidate: KasKey) -> KasKey:
+            if candidate.kas_uri != kas.uri or candidate.key.key_id != public_key.kid:
+                raise ValueError(
+                    f"Unexpected key returned for KAS {kas.uri} kid={public_key.kid}"
+                )
+            if normalized_pem(candidate.key.public_key_ctx.pem) != normalized_pem(
+                public_key.pem
+            ):
+                raise ValueError(
+                    f"KAS {kas.uri}: key kid={public_key.kid} PEM mismatch"
+                )
+            return candidate
+
+        def existing_key() -> KasKey | None:
+            for candidate in self.kas_registry_keys_list(kas):
+                if (
+                    candidate.key.key_id == public_key.kid
+                    and candidate.kas_uri == kas.uri
+                ):
+                    return verified(candidate)
+            return None
+
+        if existing := existing_key():
+            return existing
 
         if not public_key.algStr:
             public_key.algStr = kas_public_key_alg_to_str(public_key.alg)
@@ -227,7 +257,7 @@ class OpentdfCommandLineTool:
         cmd = self.otdfctl + "policy kas-registry key create --mode public_key".split()
         cmd += [
             f"--kas={kas.uri}",
-            f"--public-key-pem={base64.b64encode(public_key.pem.encode('utf-8')).decode('utf-8')}",
+            f"--public-key-pem={base64.b64encode(_pem_text(public_key.pem).encode('utf-8')).decode('utf-8')}",
             f"--key-id={public_key.kid}",
             f"--algorithm={public_key.algStr}",
         ]
@@ -244,27 +274,14 @@ class OpentdfCommandLineTool:
         if process.returncode != 0:
             err_str = (err.decode() if err else "") + (out.decode() if out else "")
             if "already_exists" in err_str or "unique field violation" in err_str:
-                logger.info(
-                    f"Key {public_key.kid} already exists on {kas.uri}, returning existing key"
-                )
-                # Query existing keys and find the one we tried to create
-                existing_keys = self.kas_registry_keys_list(kas)
-                for existing_key in existing_keys:
-                    if existing_key.key.key_id == public_key.kid:
-                        logger.info(
-                            f"Key {public_key.kid} found in existing keys, returning it"
-                        )
-                        return existing_key
-                # Key not found in list (shouldn't happen)
+                if existing := existing_key():
+                    return existing
                 raise AssertionError(
-                    f"Key creation failed with 'already_exists' error, but key {public_key.kid} "
-                    f"not found when querying existing keys. This suggests a conflict. "
-                    f"Error: {err_str}"
+                    f"Key {public_key.kid} not found on {kas.uri} after conflict: {err_str}"
                 )
-            # Different error, raise it
-            assert False, f"Key creation failed: {err_str}"
+            raise AssertionError(f"Key creation failed: {err_str}")
 
-        return KasKey.model_validate_json(out)
+        return verified(KasKey.model_validate_json(out))
 
     def kas_registry_create_key(
         self,
@@ -384,13 +401,10 @@ class OpentdfCommandLineTool:
         if legacy:
             cmd += [f"--legacy={legacy}"]
 
-        logger.info(f"kas-registry key-import [{' '.join(cmd)}]")
+        # The wrapper echoes argv (including private material) to stderr.
+        logger.info("Importing key %s on %s", key_id, kas_id)
         process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         out, err = process.communicate()
-        if err:
-            print(err, file=sys.stderr)
-        if out:
-            print(out)
 
         # Handle race condition: if key already exists, verify it matches and return it
         if process.returncode != 0:
@@ -403,8 +417,8 @@ class OpentdfCommandLineTool:
                 if kas_entry is None:
                     # Can't query without KasEntry object, re-raise
                     raise AssertionError(
-                        f"Key import failed with 'already_exists' error but cannot verify "
-                        f"(kas was passed as string). Error: {err_str}"
+                        "Key import failed with 'already_exists' error but cannot verify "
+                        "(kas was passed as string)."
                     )
                 existing_keys = self.kas_registry_keys_list(kas_entry)
                 for existing_key in existing_keys:
@@ -415,12 +429,10 @@ class OpentdfCommandLineTool:
                         return existing_key
                 # Key not found in list (shouldn't happen)
                 raise AssertionError(
-                    f"Key import failed with 'already_exists' error, but key {key_id} "
-                    f"not found when querying existing keys. This suggests a conflict. "
-                    f"Error: {err_str}"
+                    f"Key import reported a conflict but {key_id} was not found on {kas_id}"
                 )
             # Different error, raise it
-            assert False, f"Key import failed: {err_str}"
+            raise AssertionError(f"Key import failed for {key_id} on {kas_id}")
 
         return KasKey.model_validate_json(out)
 
@@ -438,6 +450,28 @@ class OpentdfCommandLineTool:
             print(out)
         assert process.returncode == 0
 
+    def assign_legacy_grant(
+        self, kas: KasEntry, target: Namespace | Attribute | AttributeValue
+    ) -> None:
+        """Compatibility path for platforms before key management (v0.6)."""
+        if isinstance(target, Namespace):
+            scope = "namespace"
+        elif isinstance(target, Attribute):
+            scope = "attribute"
+        else:
+            scope = "value"
+        subprocess.run(
+            [
+                *self.otdfctl,
+                "policy",
+                "kas-grants",
+                "assign",
+                f"--kas-id={kas.id}",
+                f"--{scope}-id={target.id}",
+            ],
+            check=True,
+        )
+
     def key_assign_ns(self, key: KasKey, ns: Namespace) -> NamespaceKey:
         cmd = self.otdfctl + "policy attributes namespace key assign".split()
         cmd += [
@@ -453,23 +487,6 @@ class OpentdfCommandLineTool:
             print(out)
         assert process.returncode == 0
         return NamespaceKey.model_validate_json(out)
-
-    # Deprecated
-    def grant_assign_ns(self, kas: KasEntry, ns: Namespace) -> KasGrantNamespace:
-        cmd = self.otdfctl + "policy kas-grants assign".split()
-        cmd += [
-            f"--kas-id={kas.id}",
-            f"--namespace-id={ns.id}",
-        ]
-        logger.info(f"grant-update [{' '.join(cmd)}]")
-        process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        out, err = process.communicate()
-        if err:
-            print(err, file=sys.stderr)
-        if out:
-            print(out)
-        assert process.returncode == 0
-        return KasGrantNamespace.model_validate_json(out)
 
     def key_assign_attr(self, key: KasKey, attr: Attribute) -> AttributeKey:
         cmd = self.otdfctl + "policy attributes key assign".split()
@@ -487,23 +504,6 @@ class OpentdfCommandLineTool:
         assert process.returncode == 0
         return AttributeKey.model_validate_json(out)
 
-    # Deprecated
-    def grant_assign_attr(self, kas: KasEntry, attr: Attribute) -> KasGrantAttribute:
-        cmd = self.otdfctl + "policy kas-grants assign".split()
-        cmd += [
-            f"--kas-id={kas.id}",
-            f"--attribute-id={attr.id}",
-        ]
-        logger.info(f"grant-update [{' '.join(cmd)}]")
-        process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        out, err = process.communicate()
-        if err:
-            print(err, file=sys.stderr)
-        if out:
-            print(out)
-        assert process.returncode == 0
-        return KasGrantAttribute.model_validate_json(out)
-
     def key_assign_value(self, key: KasKey, val: AttributeValue) -> ValueKey:
         cmd = self.otdfctl + "policy attributes value key assign".split()
         cmd += [
@@ -519,23 +519,6 @@ class OpentdfCommandLineTool:
             print(out)
         assert process.returncode == 0
         return ValueKey.model_validate_json(out)
-
-    # Deprecated
-    def grant_assign_value(self, kas: KasEntry, val: AttributeValue) -> KasGrantValue:
-        cmd = self.otdfctl + "policy kas-grants assign".split()
-        cmd += [
-            f"--kas-id={kas.id}",
-            f"--value-id={val.id}",
-        ]
-        logger.info(f"grant-update [{' '.join(cmd)}]")
-        process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        out, err = process.communicate()
-        if err:
-            print(err, file=sys.stderr)
-        if out:
-            print(out)
-        assert process.returncode == 0
-        return KasGrantValue.model_validate_json(out)
 
     def key_unassign_ns(self, key: KasKey, ns: Namespace) -> NamespaceKey:
         cmd = self.otdfctl + "policy attributes namespace key unassign".split()
@@ -553,23 +536,6 @@ class OpentdfCommandLineTool:
         assert process.returncode == 0
         return NamespaceKey.model_validate_json(out)
 
-    # Deprecated in otdfctl 0.22
-    def grant_unassign_ns(self, kas: KasEntry, ns: Namespace) -> KasGrantNamespace:
-        cmd = self.otdfctl + "policy kas-grants unassign".split()
-        cmd += [
-            f"--kas-id={kas.id}",
-            f"--namespace-id={ns.id}",
-        ]
-        logger.info(f"grant-update [{' '.join(cmd)}]")
-        process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        out, err = process.communicate()
-        if err:
-            print(err, file=sys.stderr)
-        if out:
-            print(out)
-        assert process.returncode == 0
-        return KasGrantNamespace.model_validate_json(out)
-
     def key_unassign_attr(self, key: KasKey, attr: Attribute) -> AttributeKey:
         cmd = self.otdfctl + "policy attributes key unassign".split()
         cmd += [
@@ -586,23 +552,6 @@ class OpentdfCommandLineTool:
         assert process.returncode == 0
         return AttributeKey.model_validate_json(out)
 
-    # Deprecated
-    def grant_unassign_attr(self, kas: KasEntry, attr: Attribute) -> KasGrantAttribute:
-        cmd = self.otdfctl + "policy kas-grants unassign".split()
-        cmd += [
-            f"--kas-id={kas.id}",
-            f"--attribute-id={attr.id}",
-        ]
-        logger.info(f"grant-update [{' '.join(cmd)}]")
-        process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        out, err = process.communicate()
-        if err:
-            print(err, file=sys.stderr)
-        if out:
-            print(out)
-        assert process.returncode == 0
-        return KasGrantAttribute.model_validate_json(out)
-
     def key_unassign_value(self, key: KasKey, val: AttributeValue) -> ValueKey:
         cmd = self.otdfctl + "policy attributes value key unassign".split()
         cmd += [
@@ -618,23 +567,6 @@ class OpentdfCommandLineTool:
             print(out)
         assert process.returncode == 0
         return ValueKey.model_validate_json(out)
-
-    # Deprecated
-    def grant_unassign_value(self, kas: KasEntry, val: AttributeValue) -> KasGrantValue:
-        cmd = self.otdfctl + "policy kas-grants unassign".split()
-        cmd += [
-            f"--kas-id={kas.id}",
-            f"--value-id={val.id}",
-        ]
-        logger.info(f"grant-update [{' '.join(cmd)}]")
-        process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        out, err = process.communicate()
-        if err:
-            print(err, file=sys.stderr)
-        if out:
-            print(out)
-        assert process.returncode == 0
-        return KasGrantValue.model_validate_json(out)
 
     def namespace_list(self) -> list[Namespace]:
         cmd = self.otdfctl + "policy attributes namespaces list".split()
