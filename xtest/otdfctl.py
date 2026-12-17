@@ -37,6 +37,19 @@ from abac import (
 logger = logging.getLogger("xtest")
 
 
+def _pem_text(value: str) -> str:
+    """Unwrap the optional base64 transport encoding without changing PEM lines."""
+    try:
+        return base64.b64decode("".join(value.split()), validate=True).decode()
+    except ValueError:
+        return value
+
+
+def normalized_pem(value: str) -> str:
+    """Return a comparison token, ignoring PEM wrapping and whitespace."""
+    return "".join(_pem_text(value).split())
+
+
 class InvalidAlgorithm(Exception):
     """Raised when a key algorithm is not supported by the platform."""
 
@@ -213,10 +226,30 @@ class OpentdfCommandLineTool:
     def kas_registry_create_public_key_only(
         self, kas: KasEntry, public_key: KasPublicKey
     ) -> KasKey:
-        # Check if key already exists before attempting to create
-        for k in self.kas_registry_keys_list(kas):
-            if k.key.key_id == public_key.kid and k.kas_uri == kas.uri:
-                return k
+        def verified(candidate: KasKey) -> KasKey:
+            if candidate.kas_uri != kas.uri or candidate.key.key_id != public_key.kid:
+                raise ValueError(
+                    f"Unexpected key returned for KAS {kas.uri} kid={public_key.kid}"
+                )
+            if normalized_pem(candidate.key.public_key_ctx.pem) != normalized_pem(
+                public_key.pem
+            ):
+                raise ValueError(
+                    f"KAS {kas.uri}: key kid={public_key.kid} PEM mismatch"
+                )
+            return candidate
+
+        def existing_key() -> KasKey | None:
+            for candidate in self.kas_registry_keys_list(kas):
+                if (
+                    candidate.key.key_id == public_key.kid
+                    and candidate.kas_uri == kas.uri
+                ):
+                    return verified(candidate)
+            return None
+
+        if existing := existing_key():
+            return existing
 
         if not public_key.algStr:
             public_key.algStr = kas_public_key_alg_to_str(public_key.alg)
@@ -224,7 +257,7 @@ class OpentdfCommandLineTool:
         cmd = self.otdfctl + "policy kas-registry key create --mode public_key".split()
         cmd += [
             f"--kas={kas.uri}",
-            f"--public-key-pem={base64.b64encode(public_key.pem.encode('utf-8')).decode('utf-8')}",
+            f"--public-key-pem={base64.b64encode(_pem_text(public_key.pem).encode('utf-8')).decode('utf-8')}",
             f"--key-id={public_key.kid}",
             f"--algorithm={public_key.algStr}",
         ]
@@ -241,27 +274,14 @@ class OpentdfCommandLineTool:
         if process.returncode != 0:
             err_str = (err.decode() if err else "") + (out.decode() if out else "")
             if "already_exists" in err_str or "unique field violation" in err_str:
-                logger.info(
-                    f"Key {public_key.kid} already exists on {kas.uri}, returning existing key"
-                )
-                # Query existing keys and find the one we tried to create
-                existing_keys = self.kas_registry_keys_list(kas)
-                for existing_key in existing_keys:
-                    if existing_key.key.key_id == public_key.kid:
-                        logger.info(
-                            f"Key {public_key.kid} found in existing keys, returning it"
-                        )
-                        return existing_key
-                # Key not found in list (shouldn't happen)
+                if existing := existing_key():
+                    return existing
                 raise AssertionError(
-                    f"Key creation failed with 'already_exists' error, but key {public_key.kid} "
-                    f"not found when querying existing keys. This suggests a conflict. "
-                    f"Error: {err_str}"
+                    f"Key {public_key.kid} not found on {kas.uri} after conflict: {err_str}"
                 )
-            # Different error, raise it
-            assert False, f"Key creation failed: {err_str}"
+            raise AssertionError(f"Key creation failed: {err_str}")
 
-        return KasKey.model_validate_json(out)
+        return verified(KasKey.model_validate_json(out))
 
     def kas_registry_create_key(
         self,

@@ -106,17 +106,18 @@ def test_platform_key_setup(
     [(4, 1, "kas-cert.pem"), (1, 2, "kas-cert.pem"), (1, 1, "other.pem")],
     ids=["public-key-only", "rotated", "wrong-certificate"],
 )
-def test_ineligible_r1_uses_dedicated_base_key(
+@pytest.mark.parametrize("existing", [True, False], ids=["registered", "imported"])
+def test_ineligible_r1_rejected(
     monkeypatch: pytest.MonkeyPatch,
     platform_cli: Mock,
     mode: int,
     status: int,
     pem: str,
+    existing: bool,
 ):
     monkeypatch.setenv("PLATFORM_VERSION", "main")
     cli = platform_cli
-    entry = cli.kas_registry_create_if_not_present.return_value
-    existing = abac.KasKey(
+    key = abac.KasKey(
         kas_id="kas",
         kas_uri="http://localhost:8080/kas",
         key=abac.KasKeyResponseKeyDetails(
@@ -128,22 +129,55 @@ def test_ineligible_r1_uses_dedicated_base_key(
             public_key_ctx=abac.KasKeyResponsePublicKeyContext(pem=pem),
         ),
     )
-    cli.kas_registry_keys_list.return_value = [existing]
-    imported = cli.kas_registry_import_key.return_value
-    imported.key.key_id = "xtest-base-r1"
-    imported.key.key_mode = imported.key.key_status = 1
-    imported.key.public_key_ctx.pem = base64.b64encode(b"kas-cert.pem").decode()
+    cli.kas_registry_keys_list.return_value = [key] if existing else []
+    cli.kas_registry_import_key.return_value = key
 
-    keys.provision_base_key(cli)
-    cli.kas_registry_import_key.assert_called_once()
-    assert cli.kas_registry_import_key.call_args.kwargs["key_id"] == "xtest-base-r1"
-    cli.set_base_key.assert_called_once_with(imported, entry)
+    with pytest.raises(ValueError, match="r1 is not eligible"):
+        keys.provision_base_key(cli)
+    if existing:
+        cli.kas_registry_import_key.assert_not_called()
+    else:
+        cli.kas_registry_import_key.assert_called_once()
+    cli.set_base_key.assert_not_called()
 
-    cli.kas_registry_keys_list.return_value = [existing, imported]
-    cli.set_base_key.reset_mock()
-    keys.provision_base_key(cli)
-    cli.kas_registry_import_key.assert_called_once()
-    cli.set_base_key.assert_called_once_with(imported, entry)
+
+def test_base_key_rejects_unexpected_import_kid(
+    monkeypatch: pytest.MonkeyPatch, platform_cli: Mock
+):
+    monkeypatch.setenv("PLATFORM_VERSION", "main")
+    platform_cli.kas_registry_keys_list.return_value = []
+    details = platform_cli.kas_registry_import_key.return_value.key
+    details.key_id = "other"
+    details.key_mode = details.key_status = 1
+    details.public_key_ctx.pem = "kas-cert.pem"
+
+    with pytest.raises(ValueError, match="r1.*other"):
+        keys.provision_base_key(platform_cli)
+    platform_cli.set_base_key.assert_not_called()
+
+
+@pytest.mark.parametrize("encoded_file", [False, True])
+def test_base_key_reuses_matching_pem_with_trailing_newline(
+    monkeypatch: pytest.MonkeyPatch,
+    platform_cli: Mock,
+    tmp_path: Path,
+    encoded_file: bool,
+):
+    monkeypatch.setenv("PLATFORM_VERSION", "main")
+    pem = "-----BEGIN CERTIFICATE-----\nYWJj\n-----END CERTIFICATE-----"
+    encoded = base64.b64encode((pem + "\n").encode()).decode()
+    (tmp_path / "kas-cert.pem").write_text(encoded if encoded_file else pem)
+    key = Mock()
+    key.key.key_id = "r1"
+    key.key.key_mode = key.key.key_status = 1
+    key.key.public_key_ctx.pem = pem if encoded_file else encoded
+    platform_cli.kas_registry_keys_list.return_value = [key]
+
+    keys.provision_base_key(platform_cli)
+    platform_cli.kas_registry_import_key.assert_not_called()
+    platform_cli.set_base_key.assert_called_once_with(
+        key, platform_cli.kas_registry_create_if_not_present.return_value
+    )
 
 
 def test_pre_key_management_platform(monkeypatch: pytest.MonkeyPatch):
