@@ -527,7 +527,7 @@ jobs:
       ######## SPIN UP PLATFORM BACKEND #############
       - name: Check out and start up platform with deps/containers
         id: run-platform
-        uses: opentdf/platform/test/start-up-with-containers@a34072689c5476f6f091c6227fadeb71383f2ae7  # tee stdout logs on pre-0.12 (opentdf/platform#4450)
+        uses: opentdf/platform/test/start-up-with-containers@11af44a5d4826ed281bf2e0e4e31d6ff6154b393  # tee stdout logs on pre-0.12 (opentdf/platform#4450)
         with:
           platform-ref: ${{ fromJSON(needs.resolve-versions.outputs.platform-tag-to-sha)[matrix.platform-tag] }}
           # The action overlays docker-compose.yaml from bootstrap-ref, independent
@@ -1088,7 +1088,7 @@ jobs:
       # doing the measuring, which is noise rather than merely waste.
       - name: Check out and start up platform with deps/containers
         id: run-platform
-        uses: opentdf/platform/test/start-up-with-containers@a34072689c5476f6f091c6227fadeb71383f2ae7  # tee stdout logs on pre-0.12 (opentdf/platform#4450)
+        uses: opentdf/platform/test/start-up-with-containers@11af44a5d4826ed281bf2e0e4e31d6ff6154b393  # tee stdout logs on pre-0.12 (opentdf/platform#4450)
         with:
           platform-ref: ${{ needs.resolve-versions.outputs.platform-main-sha }}
           bootstrap-ref: main
@@ -1403,7 +1403,7 @@ jobs:
       # tests need would only consume runner memory and disk.
       - name: Check out and start up platform with deps/containers
         id: run-platform
-        uses: opentdf/platform/test/start-up-with-containers@a34072689c5476f6f091c6227fadeb71383f2ae7  # tee stdout logs on pre-0.12 (opentdf/platform#4450)
+        uses: opentdf/platform/test/start-up-with-containers@11af44a5d4826ed281bf2e0e4e31d6ff6154b393  # tee stdout logs on pre-0.12 (opentdf/platform#4450)
         with:
           platform-ref: ${{ needs.resolve-versions.outputs.platform-main-sha }}
           bootstrap-ref: main
@@ -1768,7 +1768,7 @@ jobs:
       # Platform main with the default KAS only, as for zip64.
       - name: Check out and start up platform with deps/containers
         id: run-platform
-        uses: opentdf/platform/test/start-up-with-containers@a34072689c5476f6f091c6227fadeb71383f2ae7  # tee stdout logs on pre-0.12 (opentdf/platform#4450)
+        uses: opentdf/platform/test/start-up-with-containers@11af44a5d4826ed281bf2e0e4e31d6ff6154b393  # tee stdout logs on pre-0.12 (opentdf/platform#4450)
         with:
           platform-ref: ${{ needs.resolve-versions.outputs.platform-main-sha }}
           bootstrap-ref: main
