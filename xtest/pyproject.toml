@@ -14,7 +14,7 @@ classifiers = [
 ]
 
 dependencies = [
-    "cryptography>=50.0.2",
+    "cryptography>=51.0.1",
     "jsonschema>=4.25.1",
     "pydantic>=2.14.4",
     "pydantic_core>=2.41.5",
