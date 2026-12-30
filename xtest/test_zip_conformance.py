@@ -477,6 +477,11 @@ def readable_zip_base(
         pytest.skip(
             "the trailer is rebuilt, so one producer suffices; js is the one used"
         )
+    if decrypt_sdk.sdk == "go" and decrypt_sdk.version == "v0.27.0":
+        pytest.skip(
+            "go@v0.27.0 predates the structural ZIP parser fixes and does not "
+            "emit a recognized parser rejection"
+        )
     ct_file = zip_conformance_tdf(
         encrypt_sdk,
         target_mode=tdfs.select_target_version(encrypt_sdk, decrypt_sdk),
